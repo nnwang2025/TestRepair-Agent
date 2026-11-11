@@ -34,6 +34,9 @@ evals/**/oracle_*/
 evals/real_world/acceptance/
 evals/real_world/reference_solutions.py
 evals/testrepair/validation-results.json
+# Internal round-by-round reports quote hidden acceptance details; keep the
+# original records on the evaluation machine.
+docs/testrepair_round*.md
 # Historical E2E screenshot contains a local checkout path; keep it locally.
 docs/assets/round9-ui-e2e.png
 # Local source snapshot, not part of the repository

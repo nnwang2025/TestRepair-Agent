@@ -1,344 +1,347 @@
-# MiniDevAgent — 基于 PERR 范式的代码工程 Agent Runtime
+# TestRepair Agent
 
-MiniDevAgent 是一个基于 **PERR（Plan-Execute-Reflect-Refine）范式**的 Hermes-style Agent Runtime，面向研发团队的代码理解、历史追溯与智能值守场景。
+面向可信 Python 项目的自主测试诊断与修复 Agent。
 
-它的核心创新在于：**用独立的 Reflection Agent 替代 ReAct 的隐式推理**，在每个执行周期后以结构化 JSON（issues/root_causes/coverage_gaps/confidence）显式评估结果质量，低置信度自动触发计划修正。
+TestRepair Agent（内部包名 `MiniDevAgent`）接收一个修复目标或失败测试，在候选工作副本中复现问题、定位代码、生成补丁、运行目标与回归测试，再由独立的 Reviewer 检查当前候选版本。运行结束后不会自动修改原项目：补丁先进入人工审批，只有明确批准并再次确认应用，才会经过源文件指纹和 revision 校验写入项目。
 
-```text
-PLAN → EXECUTE → VERIFY → REFLECT → REFINE (loop)
-        ↑_______________________________|
+> **定位边界**：这是一个面向本地可信仓库的工程执行系统，不是通用软件工程平台，也不是操作系统级安全沙箱。评测样本为 10 个小型 Python 修复夹具；结果不能外推到任意上游 issue、大型仓库或生产环境。
+
+## 目录
+
+- [核心能力](#核心能力)
+- [技术栈](#技术栈)
+- [系统架构](#系统架构)
+- [Web 控制台](#web-控制台)
+- [快速开始](#快速开始)
+- [Benchmark 结果](#benchmark-结果)
+- [验证边界与已知限制](#验证边界与已知限制)
+- [测试与 CI](#测试与-ci)
+- [项目结构](#项目结构)
+- [文档](#文档)
+- [License](#license)
+
+## 核心能力
+
+| 能力 | 实现 |
+|---|---|
+| 失败复现与诊断 | 在候选副本运行可见测试，保存结构化失败信息、目标测试和候选 revision |
+| Multi-Agent 协作 | Supervisor 动态委派 Planner、Explorer、Engineer、Reviewer；串行委派、单一写入角色 |
+| 候选工作副本 | 所有编辑先发生在临时工作副本；按源文件指纹和 revision 判断证据是否仍然有效 |
+| 结构化测试反馈 | `unittest` / `pytest` 的命令、输出、退出码、超时和测试数回传给角色，而不是只给一句“失败” |
+| 独立 Reviewer | Reviewer 亲自检查当前 diff，并在当前 candidate revision 上运行测试；不能修改代码 |
+| Finish Gate | 修改任务声明完成前，检查证据、验收条件、候选 revision 和独立审查批准 |
+| Attempt 与回滚 | 实现 Attempt、checkpoint、结构化失败反馈和回滚路径；真实模型的跨 Attempt 行为尚未验证 |
+| 人工交付 | 补丁只作为候选展示；批准不等于写入，应用前再次校验指纹、revision 和 `patch_id` |
+| 任务服务 | FastAPI + SQLite 持久化任务、Run、Attempt、Event、Approval；单 Worker 异步执行 |
+| 实时观察 | 只读 SSE 事件流和原生 Web UI；刷新后从 SQLite 恢复历史，断线重连不续跑 Agent |
+| 可复用 Skill | 8 个分析、历史与编辑 Skill，通过 `invoke_skill` 接入多 Agent 角色，也服务 legacy 引擎 |
+
+`completed` 表示运行时交付检查通过，**不等于需求已被完整证明**。验收条件仍由模型提出，测试通过也只覆盖这些测试检查的行为。
+
+## 技术栈
+
+| 层 | 技术 |
+|---|---|
+| 语言与运行时 | Python 3.12、`unittest` / `pytest` 子进程 |
+| Agent Runtime | 本项目实现的 Supervisor 编排、角色工具循环、证据账本、共享预算 |
+| 模型接入 | OpenAI 兼容 Chat Completions API，支持多轮 tool calling；真实评测使用 DeepSeek `deepseek-flash` |
+| Web 服务 | FastAPI、Pydantic v2、Uvicorn |
+| 持久化 | SQLAlchemy 2.x、SQLite（WAL、外键、`busy_timeout`） |
+| 前端 | 无构建步骤的原生 HTML / CSS / JavaScript；SSE |
+| 可选组件 | Redis 会话记忆；Dockerfile / Compose（本轮未完成容器实测） |
+
+多 Agent 编排由本项目运行时实现，不依赖 LangGraph、CrewAI 或其他 Agent 框架。
+
+## 系统架构
+
+### Multi-Agent Runtime
+
+```mermaid
+flowchart LR
+    U["用户任务<br/>修复目标 / 失败测试"] --> S["Supervisor<br/>coordinator"]
+
+    S -->|delegate| P["Planner<br/>计划与验收条件"]
+    S -->|delegate| E["Explorer<br/>定位代码与证据"]
+    S -->|delegate| G["Engineer<br/>修改与运行测试"]
+    S -->|delegate| R["Reviewer<br/>独立验证当前 revision"]
+
+    P -->|report| S
+    E -->|report| S
+    G -->|report| S
+    R -->|"approve / revise"| S
+
+    subgraph Shared["共享执行上下文"]
+        W["Candidate Workspace<br/>单一写入者"]
+        L["Evidence Ledger<br/>证据 ID 与时效"]
+        B["Shared Budget<br/>模型调用 / 工具 / 时间"]
+        T["Test Runner<br/>unittest / pytest"]
+    end
+
+    P -.->|只读| W
+    E -.->|只读| W
+    G -->|"write / edit"| W
+    G --> T
+    R --> T
+    S --> B
 ```
 
-## 场景故事
+各角色共享候选工作副本、证据账本和全局预算，但不共享完整模型对话：角色通过 `report` 和证据 ID 交换结论。当前采用**串行委派、单一写入角色**，没有并行修改同一仓库。
 
-> 一个 5 人 Python 后端团队维护着 AuthService 微服务。3 个月里产生了 12 个 commit、4 个 issue、6 段群聊讨论、8 条部署日志。新人入职时，需要花半天搞清楚"login 空密码漏洞谁修的？为什么这么改？"——而 MiniDevAgent 能在 10 秒内从 Git + Issue + Chat + Log 的混合记忆中检索到完整答案。
+| Agent | 权限与职责 |
+|---|---|
+| `coordinator` | `delegate` / `team_state` / `finish`；动态委派和汇总，不能直接读写代码或执行测试 |
+| `planner` | 读取、搜索、分析 Skill、`update_plan`；维护验收条件，不能修改代码 |
+| `explorer` | 读取、搜索、历史与分析 Skill；定位代码和证据，不能修改计划或代码 |
+| `engineer` | 读取、修改、测试和全部 Skill；不能自行改写验收条件或批准交付 |
+| `reviewer` | 读取、测试、分析 Skill；独立审查，不能修改代码或验收条件 |
 
-```text
-Q: "login 空密码漏洞是谁修的？为什么？"
-A: 【回答】
-   login() 空密码校验由 bob 在 commit d4f8b1c6 中修复。
-   根因：login() 没有对空 username/password 做显式校验，
-   空字符串绕过 user_store 比对逻辑（Python 空字符串相等性问题）。
+### 从失败测试到人工交付
 
-   【关键文件】auth.py
-
-   【代码/记忆证据】
-   - [ISS-101] login() accepts empty password ... (2025-02-14, resolved by bob)
-   - [Chat] alice: 刚 code review 发现 login() ... bob: 当时为了快速上线 demo 没加校验
-   - [Commit d4f8b1c6] fix: login() accepts empty password — add validation
-   - [Deploy Log] TypeError: 'NoneType' object is not subscriptable (2025-02-13, prod)
+```mermaid
+flowchart TD
+    A["失败测试 + 修复目标"] --> B["复现与诊断"]
+    B --> C["在候选工作副本生成补丁"]
+    C --> D["运行目标测试与回归测试"]
+    D -->|失败| E["结构化失败反馈<br/>命令 / 输出 / 退出码 / 测试数"]
+    E --> C
+    D -->|通过| F["Reviewer 独立检查 diff<br/>并运行当前 revision 测试"]
+    F -->|revise| C
+    F -->|approved| G["Finish Gate<br/>证据 + 验收条件 + 当前候选"]
+    G --> H["候选补丁<br/>尚未写入项目"]
+    H --> I["人工审批"]
+    I -->|拒绝| J["丢弃候选，保留审计记录"]
+    I -->|批准并应用| K["校验源文件指纹 / revision / patch_id<br/>逐文件原子写入，失败回滚"]
+    K --> L["项目文件更新"]
 ```
 
-## 架构
+在反馈迭代臂中，运行时可保留 Attempt 历史并在测试失败后重新修改；本轮真实模型运行没有触发第二次 Attempt，因此图中的重试路径不能视为已经在真实模型中验证。
 
-```
-                        用户接口
-                    CLI  │  FastAPI REST
-                         │
-               HarnessRuntime (总调度器)
-                         │
-       ┌─────────────────┼──────────────────┐
-       │                 │                  │
-   [Ingestion]      [PERR Loop]        [Answer]
-   Git/Issue/    Plan→Execute→Verify   混合证据
-   Chat/Log      →Reflect→Refine       三段回答
-       │                 │                  │
-       └─────────────────┼──────────────────┘
-                         │
-            ┌────────────┼────────────┐
-            │            │            │
-       [8 Skills]   [MCP Tools]   [Memory]
-       项目概览      FileSystem     Hot(会话)
-       函数分析      CodeAnalysis   Cold(持久)
-       依赖追踪      Terminal       三层检索
-       代码编辑                      写回机制
-       代码修复
-       记忆召回
-       问题追踪
-       入口分析
+### FastAPI、SQLite、Worker、SSE 与 Web UI
+
+```mermaid
+flowchart LR
+    UI["Web UI<br/>原生 HTML / CSS / JS"] -->|REST| API["FastAPI"]
+    UI -->|只读 SSE| API
+    API --> DB[("SQLite<br/>Task / Run / Attempt / Event / Approval")]
+    API --> TM["TaskManager<br/>单 Worker + 租约"]
+    TM --> DB
+    TM --> RT["Agent Runtime<br/>Harness / MultiAgentRunner"]
+    RT --> WS["候选工作副本"]
+    RT --> TR["测试执行后端<br/>local-trusted / container"]
+    API --> STATIC["/ui 静态资源"]
 ```
 
-## PERR vs ReAct
+- 任务写入 SQLite，单 Worker 认领并执行；服务重启时按状态恢复或要求人工处理。
+- SSE 只读取已持久化事件，通过 `Last-Event-ID` 或 `after` 游标补发；断开连接不会取消或续跑任务。
+- Web UI 支持任务列表、阶段与预算、测试结果、时间线、候选 diff、人工批准和应用。
+- API 没有身份认证，默认只应监听本机；不要直接公开部署。
 
-| | ReAct | MiniDevAgent PERR |
-|---|---|---|
-| 推理方式 | 隐式混在 Thought 文本里 | **显式结构化 Reflection** |
-| 评估标准 | LLM 自由文本 | JSON: issues/root_causes/gaps/confidence |
-| 纠错触发 | 依赖 prompt engineering | **confidence < 0.85 → 自动 refine** |
-| 状态管理 | 无显式状态机 | **LangGraph StateGraph + 条件边** |
-| 可观测性 | 仅文本日志 | Agent Trace + PERR 轮次统计 |
-| 终止条件 | LLM 自行判断 | 置信度阈值 + 最大 3 轮 refine |
+## Web 控制台
 
-## 核心模块
+以下截图来自本地演示数据库和合成的 `clamp` 修复任务，已移除本机绝对路径、凭据和真实模型调用记录；它们是 UI 展示，不是 v2 Benchmark 的运行结果。
 
-### 1. PERR Agent Loop (`src/runtime/harness.py`)
+| 任务列表 | 任务详情 |
+|---|---|
+| ![任务列表](docs/assets/ui-task-list.png) | ![任务详情](docs/assets/ui-task-overview.png) |
+| **Agent 执行时间线** | **候选补丁 Diff 与人工审批** |
+| ![Agent 执行时间线](docs/assets/ui-agent-timeline.png) | ![候选补丁 Diff](docs/assets/ui-patch-diff.png) |
 
-```python
-# 复杂任务（code_edit, code_fix, dependency_trace）走完整 PERR 循环：
-while refinement_round <= MAX_REFINE_ROUNDS:
-    skill_result = _execute_skill(question, plan, state)     # EXECUTE
-    verify_result = _verify_execution(skill_result, state)   # VERIFY
-    reflection = reflection_agent.reflect(...)                # REFLECT
-    if reflection.confidence >= 0.85:
-        break                                                 # 达到阈值，退出
-    plan = _refine_plan(plan, reflection)                     # REFINE
-    refinement_round += 1
-```
-
-### 2. Reflection Agent (`src/agents/reflection_agent.py`)
-
-输出结构化反思结果：
-
-```python
-ReflectionResult(
-    success=True/False,
-    issues_found=["发现的问题"],
-    root_causes=["根因分析（不是表象！）"],
-    coverage_gaps=["遗漏了哪些检查"],
-    suggested_fixes=["具体修正建议"],
-    confidence=0.85,         # 0-1 置信度
-    should_retry=True/False, # 是否触发 refine
-    refinement_plan=["修正后的执行步骤"]
-)
-```
-
-### 3. 三层混合检索记忆 (`src/memory/cold_memory.py`)
-
-| Tier | 依赖 | 能力 |
-|---|---|---|
-| 1 | 零依赖 | Counter 词袋 + BM25 + 精确匹配 + 实体匹配 |
-| 2 | numpy | TF-IDF 向量余弦相似度 |
-| 3 | sentence-transformers | 语义 Embedding（384 维） |
-
-五维融合打分：`score = exact×4 + entity×3 + semantic×2 + bm25×1 + recency×0.25`
-
-### 4. 数据接入层 (`src/ingestion/`)
-
-| Ingestor | 数据源 | 输出 |
-|---|---|---|
-| `GitIngestor` | `git log` 或 commits.json | 每条 commit → memory record |
-| `IssueIngestor` | issues.json | 每个 issue → memory record（含 resolution + 讨论） |
-| `ChatIngestor` | chat_logs.json | 每条消息 → record，含线程 → 合并为 episodic record |
-| `LogIngestor` | deployment_logs.json | 每条日志 → record（ERROR → kind="error"，traceback 提取实体） |
-
-Session 创建时自动运行 `IngestionPipeline.ingest_all()`，数据自动写入 ColdMemory。
-
-### 5. 代码编辑安全链路 (`src/skills/code_edit_skill.py`)
-
-```
-LLM 接收完整文件 + 修改意图 → 返回修改后完整文件
-  → ast.parse() 语法验证
-  → difflib.unified_diff() 生成 diff
-  → Dry-run 预览（不写文件）
-  → 用户 CLI 输入 "yes"
-  → Stale 检测（比对文件内容是否被外部修改）
-  → 创建 .bak 备份
-  → 写入新文件
-  → compileall + pytest 验证
-  → 记录到 patch_history.jsonl
-```
-
-### 6. LangGraph 状态机 (`src/graph.py`)
-
-```text
-PLAN → EXECUTE → [needs_verify?] → VERIFY → REFLECT
-                                     ↓
-                                  REFLECT → [should_continue?]
-                                              ├─ refine → REFINE → EXECUTE (loop)
-                                              └─ finalize → FINALIZE → END
-```
+UI 不使用 `innerHTML` / `eval` 渲染服务端数据，代码片段和 Trace 作为文本写入 DOM；页面设置 CSP、`nosniff`、`no-referrer` 和禁止 iframe 嵌入。历史 headless Chrome E2E 曾跑通任务详情、时间线和补丁流程，但本 README 截图使用脱敏演示数据。
 
 ## 快速开始
 
-```bash
-# 安装依赖
-pip install -r requirements.txt
+### 环境要求
 
-# 启动交互模式（demo_project 包含预制团队历史数据）
-python src/main.py demo_project --trace
+- Python 3.12（开发与 CI 验证版本）
+- 一个支持多轮 tool calling 的 OpenAI 兼容模型端点
+- 仅对可信 Python 仓库运行测试；工作副本是文件隔离，不是 OS 沙箱
+
+### 安装
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
-交互示例：
-
-```text
-问题> login 空密码漏洞是谁修的？为什么？
-
-【规划】task_type: memory_recall
-【技能选择】skill: MemoryRecallSkill
-【工具调用】ColdMemory.retrieve (26 records searched)
-
-【回答】
-login() 空密码校验修复由 bob 完成（commit d4f8b1c6）。原因是 alice 在 code review
-中发现 login() 没有对空 username/password 做显式校验，空字符串可以绕过 user_store
-的密码比对逻辑。diana 创建了 ISS-101 追踪，bob 在 2025-02-14 修复。
-
-【关键文件】auth.py
-
-【证据】
-- [ISS-101] login() accepts empty password ... (security, p0, resolved)
-- [Chat] alice→bob→diana 讨论线程 (2025-02-13)
-- [Commit d4f8b1c6] fix: login() accepts empty password (bob, 2025-02-14)
-- [Deploy Log] TypeError in login() auth.py:42 (2025-02-13, prod)
-```
-
-```text
-问题> 给 login() 增加空用户名和空密码校验
-
-【规划】task_type: code_edit, complexity: moderate
-【执行】CodeEditSkill → LLM 生成新代码 → AST 验证通过
-【Patch生成】dry_run: True
-
---- a/demo_project/auth.py
-+++ b/demo_project/auth.py
-@@
-     def login(self, username, password):
-+        if not username or not password:
-+            return False
-         user = self.user_store.get(username)
-         return bool(user and user.get("password") == password)
-
-是否应用该修改？输入 yes 确认：yes
-
-【执行验证】
-- backup: demo_project/auth.py.bak
-- compileall return_code: 0
-- 已写入 cold memory
-```
-
-## Docker 部署
+Linux / macOS：
 
 ```bash
-# 一键启动（API + Redis）
-docker-compose up -d
-
-# 验证服务状态
-curl http://localhost:8000/health
-# → {"status":"ok","service":"MiniDevAgent","version":"2.0","redis":{"backend":"redis","connected":true}}
-
-# 进入 CLI 交互模式
-docker-compose --profile cli run --rm cli
-
-# 查看日志
-docker-compose logs -f api
+python3.12 -m venv .venv
+./.venv/bin/python -m pip install -r requirements-dev.txt
 ```
 
-**docker-compose 服务拓扑：**
+### 配置模型
 
-```text
-┌─────────────────┐     ┌──────────────────┐
-│  Redis 7 Alpine │◀───▶│  MiniDevAgent API│
-│  :6379          │     │  :8000           │
-│  AOF 持久化     │     │  FastAPI + uvicorn│
-│  max 256mb LRU  │     │  PERR Agent Loop │
-└─────────────────┘     └──────────────────┘
-        │                        │
-        ▼                        ▼
-  Session 记忆              挂载 demo_project
-  多进程共享                 持久化 agent_data
-  检索缓存                   volume
+复制 `.env.example` 为 `.env`，填入你自己的端点信息：
+
+```dotenv
+OPENAI_API_KEY=your-api-key
+OPENAI_BASE_URL=https://your-provider.example/v1
+MODEL_NAME=your-tool-calling-model
+TOOL_ONLY=false
+APP_PORT=8000
 ```
 
-## Redis 集成
+`.env.example` 中的端点和模型只是占位示例，不是本轮 Benchmark 配置。运行时只读取 `OPENAI_*` 和 `MODEL_NAME`；不要把真实密钥提交到仓库、日志或数据库。
 
-MiniDevAgent 实现了**渐进式 Redis 集成**——有 Redis 时自动启用持久化与多进程共享，没有时降级为内存模式。
+首次接入先做离线配置检查，再显式执行协议握手：
 
-| 功能 | 无 Redis（单进程） | 有 Redis（多进程） |
-|---|---|---|
-| 会话记忆 | Python list，进程重启丢失 | Redis List，AOF 持久化 |
-| 多进程共享 | ❌ 不支持 | ✅ Redis key 隔离 |
-| 检索缓存 | 无 | Redis String，5min TTL |
-| Session 元数据 | Python dict | Redis Hash |
-| 健康检查 | `{"backend":"in_memory"}` | `{"backend":"redis","used_memory_human":"1.2M"}` |
-
-**关键设计：**
-
-```python
-# 连接 — 自动检测 Redis 可用性
-backend = RedisMemoryBackend.connect(session_id="s1")
-# 有 Redis → redis://redis:6379/0
-# 无 Redis → 内存 dict（零依赖降级）
-
-# 写入 — 双写（本地 + Redis）
-hot_memory.bind_redis(backend)
-hot_memory.add_message("login bug fix?")
-# → self.recent_conversation.append(msg)     # 本地：零延迟
-# → self._redis.push_conversation(msg)        # Redis：持久化
-
-# 会话隔离
-# Key schema: minidevagent:{session_id}:conversation
-#             minidevagent:{session_id}:active_files
-#             minidevagent:{session_id}:cache:{query_hash}
+```powershell
+python scripts/check_model.py
+python scripts/check_model.py --execute --timeout 30
 ```
+
+第二条命令会调用模型并消耗额度。`TOOL_ONLY=true` 会阻止模型调用，适合离线测试。
+
+### 使用 CLI
+
+```powershell
+python src/main.py "C:\projects\your-python-repo" --engine multiagent --trace
+```
+
+非交互调用：
+
+```powershell
+python src/main.py "C:\projects\your-python-repo" --engine multiagent --trace `
+  --question "修复分页越界问题，保留已有接口行为"
+```
+
+任务结束后展示状态、diff 和运行记录。CLI 中可输入 `yes` 或 `:apply` 应用，`:patch` 查看差异，`:discard` 丢弃。`--yes` 只自动确认可交付补丁；失败、受阻或预算耗尽的补丁不会被应用。
+
+### 启动 Web 控制台
+
+```powershell
+python src/main.py demo_project --serve --port 8000
+```
+
+- Web UI：<http://127.0.0.1:8000/ui/>
+- Swagger：<http://127.0.0.1:8000/docs>
+- 健康检查：<http://127.0.0.1:8000/health>
+
+任务提交的项目必须位于 `AGENT_PROJECT_ROOT` 允许的根目录内。提交前需要确认目录可信；该确认不替代后端门禁，测试仍以当前用户权限运行。
+
+## Benchmark 结果
+
+### 固定 v2 任务集
+
+当前冻结任务集：[`evals/testrepair/tasks.v2.json`](evals/testrepair/tasks.v2.json)。
+
+- 10 个小型 Python 修复任务，全部为 `task_type: fix`，覆盖单文件逻辑、参数边界、异常处理、数据类型、跨文件调用、可变默认值、异常作用域、数据处理顺序、反馈定位和多缺陷修复。
+- 每个任务有可见失败测试、仓库外的隐藏验收测试和参考解；参考解与隐藏验收不进入 Agent 可见仓库。
+- v2 manifest SHA256：`b2e1d6ceced7ff3480b7208e4c2f7de2ebc130103368151b2d1b5bad99b8c6f9`。
+- 任务规模固定为 10 个小型夹具，不等于上游 issue 集、SWE-bench 或真实仓库分布。
+
+### A/B 实测结果
+
+2026-11-02 使用 DeepSeek `deepseek-flash` 完成一次统一 A/B。两个臂使用同一 manifest、模型、解释器和总预算；每臂 10 个任务，各运行一次：
+
+| 臂 | 配置 | 独立验收成功 | 平均 Agent 耗时 | 总 Token | 平均 Token |
+|---|---|---:|---:|---:|---:|
+| `baseline_single` | `max_attempts=1` | **10 / 10** | 213.6 s | 5,451,148 | 545,115 |
+| `feedback_iterative` | `max_attempts=3` | **9 / 10** | 218.3 s | 5,706,909 | 570,691 |
+
+固定预算：`AGENT_MAX_STEPS=50`、`AGENT_WORKER_MAX_STEPS=12`、`AGENT_MAX_SECONDS=600`、`max_test_runs=8`、RepairContract 时间 300 秒。
+
+A 臂平均 34.3 次模型调用、47.0 次工具调用；B 臂平均 36.0 次模型调用、49.8 次工具调用。两臂合计 **11,158,057 tokens**（20 次任务运行）。
+
+B 的唯一失败是 `tr-01-clamp-boundary`：任务在 finish gate 前耗尽共享模型调用预算，属于交付编排失败，不是隐藏验收回归。该任务的候选补丁摘要与 A 臂相同，但按运行状态计为失败，没有人工补分。
+
+### 如何解读
+
+- 这是**单次小样本 A/B**，没有重复种子、方差或置信区间。A 高于 B 不能证明单 Agent 普遍优于多 Agent，也不能证明反馈迭代机制无效。
+- B 的 `max_attempts=3` 没有带来第二次 Attempt；所有真实运行的 `average_attempts=1.0`、`rollbacks=0`。因此本轮不能宣称多次修复或跨 Attempt 回滚已经得到真实模型验证。
+- **Token 成本**以运行时实际返回的 token 统计为准；原始结果中的 `cost` 字段为空，仓库不伪造货币金额。若需要费用，应按供应商当前单价换算，并同时报告样本、模型、预算和失败案例。
+- 原始结果保留在评测机器的 `eval-results/round9-v2-ab.json`（默认不提交）；逐任务分析与复现命令见 [最终交付报告](docs/testrepair_final_report.md)。
+- 隐藏验收和 reference patch 是评测者材料，**不会发布到公开仓库**；公开克隆只能运行 fixture 结构校验和可见测试，不能重放隐藏验收。
+
+## 验证边界与已知限制
+
+| 项目 | 当前状态 |
+|---|---|
+| 跨 Attempt 真实模型自主回滚 | **未验证**。A/B 和 2026-11-03 的三次专项实验都在首次 Attempt 通过，没有第二 Attempt 或回滚 |
+| Docker 容器实测 | **未完成**。Dockerfile / Compose 配置保留；本轮环境没有可用的 Docker daemon，`container` 测试后端未在真实容器中验证 |
+| 测试执行隔离 | 默认 `local-trusted`，测试以当前用户权限运行，不是安全沙箱；不可信代码需要外部 VM / 容器 |
+| 服务部署 | 单 Worker、单进程会话；接口无身份认证；仅适合本机可信环境 |
+| Benchmark 外推 | 10 个小型修复夹具，全部为缺陷修复；不能代表功能开发、大型重构或真实上游 issue 成功率 |
+| Web UI 截图 | 使用脱敏演示数据，不是真实模型 Benchmark 记录 |
+| 浏览器 E2E | 曾用 headless Chrome 做过本地流程验证，但未纳入本轮离线 CI |
+
+## 测试与 CI
+
+### 本地离线测试
+
+```powershell
+python -m pytest tests -q
+python -m unittest discover -s tests -v
+python scripts/smoke_test.py
+python scripts/maintenance_smoke_test.py
+python scripts/validate_public_benchmark.py
+```
+
+`pytest.ini` 将默认收集范围固定为 `tests/`，避免裸 `pytest` 误收集 `evals/` 下的独立夹具和验收文件。
+
+公开克隆没有隐藏验收材料时，相关评测测试会自动跳过；`validate_public_benchmark.py` 只检查 manifest、fixture 目录、可见测试和隔离边界，不导入 Agent、不调用模型、不执行 fixture 代码。
+
+### 有 evaluator-only 材料时的本地校验
+
+```powershell
+python scripts/validate_testrepair_benchmark.py
+python scripts/evaluate_testrepair_round5.py evals/testrepair/tasks.v2.json --validate-only
+```
+
+这些命令需要本地保留的 `oracle/`、隐藏验收和 reference patch，**不在公开 CI 中运行**。
+
+### GitHub Actions
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 提供最简离线 CI：
+
+1. Python 3.12 依赖安装；
+2. `pytest` 全量离线测试；
+3. `validate_public_benchmark.py` fixture 结构校验。
+
+CI 不读取真实 API Key，不调用付费模型，不运行隐藏验收或不可信第三方仓库。
+
+可选的真实模型集成检查需要显式执行：
+
+```powershell
+python scripts/live_agent_smoke.py --execute
+```
+
+它会消耗已配置模型的额度，结果默认写入 `eval-results/` 下的时间戳 JSON；合成示例的通过不能作为真实仓库成功率。
 
 ## 项目结构
 
 ```text
 src/
-  agents/        8 个 Agent（Planner/Explorer/Analyzer/Context/
-                   Reflection/Verify/Answer + 基类）
-  skills/        8 个 Skill（项目概览/函数分析/入口分析/依赖追踪/
-                   记忆召回/问题追踪/代码编辑/代码修复）
-  ingestion/     数据接入层（Git/Issue/Chat/Log + Pipeline）
-  mcp/           MCP-compatible 工具层（FileSystem/CodeAnalysis/Terminal）
-  runtime/       运行时（Harness/State/ContextManager/PatchManager）
-  memory/        记忆系统（Hot/Cold/Redis Backend/CodeIndex/ChunkBuilder）
-  prompts/       LLM System Prompts
-  api/           FastAPI 接口
-  tools/         AST/文件/搜索/安全 工具函数
-
-demo_project/
-  .minidevagent/    预制团队历史数据
-    commits.json       12 条 Git 提交记录
-    issues.json        4 个 Issue（含讨论线程）
-    chat_logs.json     6 段群聊讨论
-    deployment_logs.json 8 条部署与错误日志
+  agents/         旧版 Planner / Answer 组件（legacy 引擎）
+  api/            FastAPI 路由、任务 API、SSE、UI 路由
+  persistence/    SQLAlchemy 模型与 TaskRepository
+  runtime/        Harness、MultiAgentRunner、Workspace、TaskManager 等
+  skills/         8 个可复用分析、历史与编辑 Skill
+  memory/         项目历史与会话记忆
+  web/            原生 Web UI 资源
+  main.py         CLI 与服务启动入口
+evals/
+  testrepair/     v2 修复夹具与公开 manifest
+  real_world/     固定上游仓库小任务集
+  tasks.example.json
+scripts/          评测、校验、冒烟与模型检查脚本
+tests/            离线运行时与真实子进程回归测试
+docs/             评测报告、验证记录与展示截图
+.github/workflows/ci.yml
 ```
 
-## 安全机制
+评测者材料 `evals/**/oracle/`、`evals/real_world/acceptance/`、`evals/real_world/reference_solutions.py` 通过 `.gitignore` 排除，保留在本地用于独立验证，不进入公开仓库。
 
-- **Dry-run 默认**：只生成 diff 预览，不写入文件
-- **人类在回路**：CLI 输入 `yes` 才应用 patch
-- **Stale 检测**：写入前比对文件是否被外部修改
-- **自动备份**：`.bak` 文件保护
-- **编译验证**：`compileall` + AST fallback + `pytest`
-- **路径防护**：所有文件操作限制在项目根目录内
-- **敏感文件保护**：阻止访问 `.env`、`.venv`、`.git`
+## 文档
 
-## 技术栈
-
-| 层 | 选型 |
-|---|---|
-| Agent 范式 | PERR（Plan-Execute-Reflect-Refine） |
-| 状态机 | LangGraph StateGraph |
-| LLM 接入 | OpenAI-compatible SDK（Qwen/DeepSeek/SiliconFlow） |
-| API 层 | FastAPI + Uvicorn |
-| 代码分析 | Python AST（`ast.parse`/`ast.walk`） |
-| 记忆检索 | BM25 + TF-IDF + sentence-transformers (可选) |
-| 数据接入 | Git/Issue/Chat/Log → normalized memory records |
-
-## 测试
-
-```bash
-# 代码理解 smoke test
-python scripts/smoke_test.py
-
-# 代码维护 smoke test
-python scripts/maintenance_smoke_test.py
-
-# 数据接入 + 混合检索验证
-python -c "
-from src.ingestion.pipeline import IngestionPipeline
-from src.memory.cold_memory import ColdMemory
-p = IngestionPipeline()
-r = p.ingest_all('demo_project')
-print(f'{r[\"total_records\"]} records from {r[\"by_source\"]}')
-cm = ColdMemory.from_project('demo_project')
-for rec in r['records']: cm.records.append(rec)
-results = cm.retrieve('login 空密码漏洞')
-for r in results: print(r['text'][:80], r['score'])
-"
-```
+- [最终交付报告](docs/testrepair_final_report.md)：完整架构、真实模型评测、预算、失败分析和发布边界。
+- [跨 Attempt 验证记录](docs/testrepair_iteration_validation.md)：三次专项实验为什么没有验证回滚能力。
+- [源码学习路线](LEARNING_GUIDE.md)：按一次任务追踪工具循环、多 Agent 协作、Skill、证据和独立验收。
+- [评测说明](evals/README.md)：任务格式、指标、正确解读方式和 Round-9 入口。
+- [TestRepair Benchmark](evals/testrepair/README.md)：fixture 结构、隔离边界和 evaluator-only 材料说明。
+- [真实仓库小任务集](evals/real_world/README.md)：固定上游版本、准备流程和限制。
 
 ## License
 
-MIT
+本仓库当前未包含 `LICENSE` 文件。开源许可证由作者在正式发布前确认；在此之前不授予额外的使用、修改或分发许可。
