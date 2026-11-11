@@ -6,8 +6,6 @@ services:
     image: redis:7-alpine
     container_name: minidevagent-redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -25,12 +23,10 @@ services:
     container_name: minidevagent-api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       # 挂载 demo 项目（含预制历史数据）
-      - ./demo_project:/app/demo_project:ro
-      # 持久化 cold memory 与 patch history
-      - agent_data:/app/.minidevagent
+      - ./demo_project:/app/demo_project
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.siliconflow.cn/v1}
@@ -38,8 +34,8 @@ services:
       # Redis 连接
       - REDIS_URL=redis://redis:6379/0
       - REDIS_ENABLED=true
-      # 可选：启用 LLM 回答润色
-      - ENABLE_LLM_ANSWER=${ENABLE_LLM_ANSWER:-true}
+      - AGENT_ENGINE=${AGENT_ENGINE:-auto}
+      - AGENT_ALLOW_COMMANDS=${AGENT_ALLOW_COMMANDS:-true}
     depends_on:
       redis:
         condition: service_healthy
@@ -61,14 +57,15 @@ services:
     profiles:
       - cli
     volumes:
-      - ./demo_project:/app/demo_project:ro
-      - agent_data:/app/.minidevagent
+      - ./demo_project:/app/demo_project
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.siliconflow.cn/v1}
       - MODEL_NAME=${MODEL_NAME:-Qwen/Qwen3-8B}
       - REDIS_URL=redis://redis:6379/0
       - REDIS_ENABLED=true
+      - AGENT_ENGINE=${AGENT_ENGINE:-auto}
+      - AGENT_ALLOW_COMMANDS=${AGENT_ALLOW_COMMANDS:-true}
     depends_on:
       redis:
         condition: service_healthy
@@ -76,6 +73,4 @@ services:
 
 volumes:
   redis_data:
-    driver: local
-  agent_data:
     driver: local

@@ -1,4 +1,4 @@
-# MiniDevAgent — 研发团队 AI 值守工程师
+# MiniDevAgent — Python 仓库自主工程执行
 # 多阶段构建：builder 安装依赖 → runtime 运行服务
 
 FROM python:3.12-slim AS builder
@@ -12,8 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 FROM python:3.12-slim AS runtime
 
 LABEL org.opencontainers.image.title="MiniDevAgent"
-LABEL org.opencontainers.image.description="PERR-based AI engineer for dev teams"
-LABEL org.opencontainers.image.version="2.0"
+LABEL org.opencontainers.image.description="Adaptive engineering agent for trusted Python repositories"
+LABEL org.opencontainers.image.version="0.6.0"
 
 RUN groupadd -r agent && useradd -r -g agent agent
 
@@ -36,4 +36,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
-CMD ["python", "src/main.py", "demo_project", "--serve", "--port", "8000"]
+CMD ["python", "-m", "uvicorn", "src.api.app:app", "--host", "0.0.0.0", "--port", "8000"]

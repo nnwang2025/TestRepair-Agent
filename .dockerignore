@@ -39,3 +39,10 @@ htmlcov/
 
 # Scripts (smoke tests, not needed in container)
 scripts/
+
+# Release / evaluation material not needed at runtime
+*.zip
+tests/
+docs/
+evals/
+eval-results/
