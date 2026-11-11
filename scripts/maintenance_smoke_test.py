@@ -4,6 +4,12 @@ from pathlib import Path
 import shutil
 import sys
 import uuid
+import os
+
+# Explicitly test legacy demo rules offline. Autonomous behavior is covered by
+# tests/test_autonomous.py and the opt-in external repository evaluation runner.
+os.environ["TOOL_ONLY"] = "true"
+os.environ["AGENT_ENGINE"] = "legacy"
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -16,6 +22,12 @@ def copy_project() -> Path:
     temp_dir = ROOT / ".tmp_maintenance_tests" / uuid.uuid4().hex
     temp_dir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / "demo_project", temp_dir / "demo_project", ignore=shutil.ignore_patterns("__pycache__"))
+    # The checked-in example may already be fixed. Seed the old bug ONLY in the
+    # disposable fixture, so this regression doesn't depend on demo history.
+    auth = temp_dir / "demo_project" / "auth.py"
+    content = auth.read_text(encoding="utf-8")
+    content = content.replace("        if not username or not password:\n            return False\n", "", 1)
+    auth.write_text(content, encoding="utf-8")
     return temp_dir / "demo_project"
 
 
@@ -32,11 +44,11 @@ def main() -> None:
     assert "+        if not username or not password:" in result["pending_patch"]["diff"]
     assert auth_path.read_text(encoding="utf-8") == original_auth, "dry-run should not write"
 
-    applied = harness.apply_pending_patch("maint")
+    applied = harness.apply_pending_patch("maint", patch_id=result["pending_patch"]["patch_id"])
     assert applied["applied"] is True, applied
-    assert (project / "auth.py.bak").exists(), "backup missing"
+    assert (Path(applied["apply"]["backup_dir"]) / "files" / "auth.py").exists(), "backup missing"
     assert "if not username or not password" in auth_path.read_text(encoding="utf-8")
-    assert "return_code" in applied["verification"]["compileall"]["data"], applied["verification"]
+    assert applied["verification"]["scope"] == "syntax_only", applied["verification"]
     assert applied["verification"]["success"] is True, applied["verification"]
 
     fix_project = copy_project()

@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import os
+
+# This checks the deterministic legacy path, not model capability.
+os.environ["TOOL_ONLY"] = "true"
+os.environ["AGENT_ENGINE"] = "legacy"
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
