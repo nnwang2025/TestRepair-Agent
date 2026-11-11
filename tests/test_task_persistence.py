@@ -134,14 +134,14 @@ class TaskPersistenceTests(unittest.TestCase):
         self.repository.append_lifecycle_event(
             task["task_id"], None, "tool_result", {
                 "api_key": "fixture-api-key-not-a-secret",
-                "headers": {"Authorization": "Bearer abcdefghijklmnop"},
+                "headers": {"Authorization": "Bearer fixture-bearer-not-a-secret"},
                 "note": "password=fixture-password-not-a-secret should be hidden",
                 "safe": "app.py",
             })
         events = self.repository.list_events(task["task_id"])
         serialized = json.dumps(events)
         self.assertNotIn("fixture-api-key-not-a-secret", serialized)
-        self.assertNotIn("abcdefghijklmnop", serialized)
+        self.assertNotIn("fixture-bearer-not-a-secret", serialized)
         self.assertNotIn("fixture-password-not-a-secret", serialized)
         self.assertIn("app.py", serialized)
 

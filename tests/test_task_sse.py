@@ -207,15 +207,16 @@ class TaskSseTests(unittest.TestCase):
         self.repository.request_cancel(task["task_id"])
         self.repository.append_lifecycle_event(
             task["task_id"], None, "tool",
-            {"api_key": "fixture-api-key-not-a-secret", "password": "fixture-password-not-a-secret",
-             "note": "Authorization: Bearer abcdefghijklmnop"})
+            {"api_key": "fixture-api-key-not-a-secret",
+             "password": "fixture-password-not-a-secret",
+             "note": "Authorization: Bearer fixture-bearer-not-a-secret"})
         with self._client(manager) as client:
             url = f"/tasks/{task['task_id']}/events/stream"
             with client.stream("GET", url) as response:
                 wire = "\n".join(response.iter_lines())
         self.assertNotIn("fixture-api-key-not-a-secret", wire)
         self.assertNotIn("fixture-password-not-a-secret", wire)
-        self.assertNotIn("abcdefghijklmnop", wire)
+        self.assertNotIn("fixture-bearer-not-a-secret", wire)
         self.assertIn('"***"', wire)
         self.assertIn("event: end", wire)
 
