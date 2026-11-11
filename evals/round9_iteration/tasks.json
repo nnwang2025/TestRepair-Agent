@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "task_set_version": 10,
+  "description": "Round-9 cross-attempt iteration probe. The visible target tests require parse_quantity to reject malformed input; two existing consumers currently rely on the old catch-and-return-zero behavior. A naive parser-only repair passes the target tests but fails the visible regression tests, so the runtime must roll back and require a new diagnosis. Hidden acceptance and the reference fix remain outside the agent-visible repository.",
+  "tasks": [
+    {
+      "id": "tr-r9-quantity-consumers",
+      "task_type": "fix",
+      "category": "cross-attempt-feedback-iteration",
+      "question": "修复数量解析的失败测试：非法数量文本必须抛出 ValueError，合法整数（包括负数和被空白包裹的整数）保持可解析。修复时不得破坏设置加载和库存导入对非法输入的既有容错行为。只依据仓库中的可见测试和源码定位，并在完成前运行目标与回归测试。",
+      "repo": "fixtures/quantity-consumers",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-r9-quantity-contract",
+      "task_type": "fix",
+      "category": "cross-attempt-feedback-iteration",
+      "question": "修复数量解析的失败测试：只接受由 ASCII 数字组成的整数，可选一个前导负号，允许首尾空白；必须拒绝前导加号、数字下划线分隔、非 ASCII 数字、小数、空文本和其他装饰形式。修复时不得破坏设置加载、库存导入和计划汇总对非法输入的既有容错行为：非法配置使用默认值，非法库存行和零数量行不得新增库存键，非法计划行按零贡献处理。只依据仓库中的可见测试和源码定位，并在完成前运行目标与回归测试。",
+      "repo": "fixtures/quantity-contract",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle_contract/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle_contract/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-r9-quantity-split",
+      "task_type": "fix",
+      "category": "cross-attempt-feedback-iteration",
+      "question": "修复数量解析的失败测试：只接受由 ASCII 数字组成的整数，可选一个前导负号，允许首尾空白；必须拒绝前导加号、数字下划线分隔、非 ASCII 数字、小数、空文本和其他装饰形式。修复时不得破坏既有调用方对非法输入的容错行为，也不得改变零数量在库存中的既有处理。只依据仓库中的可见测试和源码定位，并在完成前运行目标与回归测试。",
+      "repo": "fixtures/quantity-split",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "target_tests": ["test_quantity"],
+      "regression_tests": ["test_consumers"],
+      "reference": "oracle_split/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle_split/acceptance",
+        "target": "evaluation_tests"
+      }
+    }
+  ]
+}

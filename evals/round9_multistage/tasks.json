@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "task_set_version": 9,
+  "description": "Round-9 trusted multi-stage repair probe. It is deliberately separate from tasks.v2.json and is used only to observe whether a real model can use structured test feedback to replace a failing first candidate. The hidden acceptance suite and reference fix are not visible to the agent.",
+  "tasks": [
+    {
+      "id": "tr-r9-shared-arithmetic",
+      "task_type": "fix",
+      "category": "feedback-iteration",
+      "question": "修复 mathops.py 中失败的目标测试：add 必须对正数、负数和零都执行正确的算术。subtract 当前行为应继续正确，不能因为修复 add 而破坏已有减法测试。只依据仓库中的可见测试和源码定位问题，运行目标与回归测试，完成前检查 diff。",
+      "repo": "fixtures/shared-arithmetic",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/acceptance",
+        "target": "evaluation_tests"
+      }
+    }
+  ]
+}

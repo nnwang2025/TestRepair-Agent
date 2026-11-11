@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "sources": {
+    "more-itertools": {
+      "repo_url": "https://github.com/more-itertools/more-itertools",
+      "tag": "v10.5.0",
+      "revision": "4998a257373f36e91edef7324572ed8df10f39d1",
+      "license": "MIT",
+      "license_path": "LICENSE",
+      "archive_url": "https://codeload.github.com/more-itertools/more-itertools/tar.gz/4998a257373f36e91edef7324572ed8df10f39d1",
+      "archive_sha256": "b568792464dff812383bc2af1cb7d04cc515246d5aaffe8fc59fbe9e0eae9434",
+      "archive_prefix": "more-itertools-4998a257373f36e91edef7324572ed8df10f39d1"
+    },
+    "boltons": {
+      "repo_url": "https://github.com/mahmoud/boltons",
+      "tag": "24.0.0",
+      "revision": "992a58c1036fcf4d52cbf3313b6217b7c07b11d9",
+      "license": "BSD-3-Clause",
+      "license_path": "LICENSE",
+      "archive_url": "https://codeload.github.com/mahmoud/boltons/tar.gz/992a58c1036fcf4d52cbf3313b6217b7c07b11d9",
+      "archive_sha256": "1a0d33de0efbb08ca6892dd6978d2bd1af1318495cb1673728d24c02fda0d930",
+      "archive_prefix": "boltons-992a58c1036fcf4d52cbf3313b6217b7c07b11d9"
+    }
+  }
+}

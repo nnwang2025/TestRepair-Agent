@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "illustrative-auth-understanding",
+      "task_type": "understand",
+      "repo": "../demo_project",
+      "question": "Explain how authentication flows through this repository. Identify the relevant files and symbols, and distinguish verified behavior from assumptions. Do not change files.",
+      "note": "Illustrative local example only. Requires manual review; this is not a real-world benchmark or a scored acceptance task."
+    }
+  ]
+}

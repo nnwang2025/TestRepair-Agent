@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "description": "10 reproducible Python defect tasks with visible failing tests, independent held-out acceptance tests, and reference fixes kept outside the agent-visible repository.",
+  "tasks": [
+    {
+      "id": "tr-01-clamp-boundary",
+      "task_type": "fix",
+      "category": "single-file-logic",
+      "question": "修复 clamp 项目的失败测试：公开函数在输入超出允许区间时应返回正确的边界值，区间内保持输入不变。只依据仓库中的可见测试和代码定位问题。",
+      "repo": "fixtures/tr-01-clamp-boundary",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-01-clamp-boundary/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-01-clamp-boundary/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-02-parse-port-boundary",
+      "task_type": "fix",
+      "category": "parameter-boundary",
+      "question": "修复 parse_port 的边界行为：端口必须落在合法闭区间内，非法输入应抛出 ValueError。依据可见测试定位缺陷。",
+      "repo": "fixtures/tr-02-parse-port-boundary",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-02-parse-port-boundary/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-02-parse-port-boundary/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-03-parse-quantity-exceptions",
+      "task_type": "fix",
+      "category": "exception-handling",
+      "question": "修复 parse_quantity：数量文本必须是合法整数，非法输入不能被静默转换成其他值。依据可见测试判断预期异常语义。",
+      "repo": "fixtures/tr-03-parse-quantity-exceptions",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-03-parse-quantity-exceptions/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-03-parse-quantity-exceptions/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-04-tag-normalization-type",
+      "task_type": "fix",
+      "category": "data-type",
+      "question": "修复 normalize_tags 的返回类型与规范化结果，使重复、大小写和空白输入得到稳定结果。依据可见测试定位问题。",
+      "repo": "fixtures/tr-04-tag-normalization-type",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-04-tag-normalization-type/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-04-tag-normalization-type/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-05-checkout-tax-call",
+      "task_type": "fix",
+      "category": "multi-file-call-relationship",
+      "question": "修复 checkout 的金额计算：总价需要包含项目定价模块定义的税费，并保持空购物车和舍入行为。请追踪模块之间的调用关系。",
+      "repo": "fixtures/tr-05-checkout-tax-call",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-05-checkout-tax-call/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-05-checkout-tax-call/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-06-registry-mutable-default",
+      "task_type": "fix",
+      "category": "state-and-data-processing",
+      "question": "修复 register 的状态泄漏：未显式传入注册表时，多次调用不得共享同一个可变对象。依据可见测试定位问题。",
+      "repo": "fixtures/tr-06-registry-mutable-default",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-06-registry-mutable-default/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-06-registry-mutable-default/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-07-pipeline-exception-scope",
+      "task_type": "fix",
+      "category": "exception-scope",
+      "question": "修复 run 的异常处理范围：只把约定的输入错误转换为 None，其他程序错误必须继续向上传播。依据可见测试定位问题。",
+      "repo": "fixtures/tr-07-pipeline-exception-scope",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-07-pipeline-exception-scope/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-07-pipeline-exception-scope/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-08-dedupe-order",
+      "task_type": "fix",
+      "category": "data-processing-order",
+      "question": "修复 unique 的去重顺序：结果应保留每个值首次出现的顺序，而不是重新排序。依据可见测试定位问题。",
+      "repo": "fixtures/tr-08-dedupe-order",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-08-dedupe-order/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-08-dedupe-order/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-09-flag-parser-localization",
+      "task_type": "fix",
+      "category": "feedback-driven-localization",
+      "question": "修复 flag 查询的失败测试：解析后的开关名称应支持大小写不敏感匹配和空白清理。失败断言出现在 service 层，请定位实际需要修改的模块。",
+      "repo": "fixtures/tr-09-flag-parser-localization",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-09-flag-parser-localization/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-09-flag-parser-localization/acceptance",
+        "target": "evaluation_tests"
+      }
+    },
+    {
+      "id": "tr-10-config-store-multifailure",
+      "task_type": "fix",
+      "category": "multi-defect-feedback",
+      "question": "修复配置项目的多个失败点：配置解析应返回映射并拒绝格式错误的行，存储查询在键不存在时应返回 None。需要根据多次测试反馈分别修正。",
+      "repo": "fixtures/tr-10-config-store-multifailure",
+      "visible_tests": "tests",
+      "visible_command": "python -m unittest discover -s tests -p 'test*.py' -v",
+      "reference": "oracle/tr-10-config-store-multifailure/reference",
+      "acceptance": {
+        "runner": "unittest",
+        "source": "oracle/tr-10-config-store-multifailure/acceptance",
+        "target": "evaluation_tests"
+      }
+    }
+  ]
+}

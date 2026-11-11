@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "more-itertools-chunked-fillvalue",
+      "task_type": "feature",
+      "source_id": "more-itertools",
+      "repo": "../../eval-results/real-world/repos/more-itertools-chunked-fillvalue",
+      "repo_url": "https://github.com/more-itertools/more-itertools",
+      "revision": "4998a257373f36e91edef7324572ed8df10f39d1",
+      "license": "MIT",
+      "task_origin": "Locally authored feature request against an unmodified upstream release; not an upstream issue or SWE-bench task.",
+      "question": "Extend the public more_itertools.chunked API with a keyword-only fillvalue argument. When explicitly supplied, pad only the last incomplete chunk to n items using that object, including None. Omitting fillvalue must preserve existing behavior, including n=None and n=0. Empty inputs must not emit an all-padding chunk. strict=True must still reject incomplete chunks even if padding was requested. An explicit fillvalue with n=None must raise ValueError. Preserve single-pass lazy consumption and positional compatibility of the existing strict argument. Update the docstring and add regression tests; preserve the original tests.",
+      "acceptance": {"runner": "unittest", "source": "acceptance/chunked_fillvalue", "target": "evaluation_tests"}
+    },
+    {
+      "id": "boltons-xfrange-negative-step",
+      "task_type": "fix",
+      "source_id": "boltons",
+      "repo": "../../eval-results/real-world/repos/boltons-xfrange-negative-step",
+      "repo_url": "https://github.com/mahmoud/boltons",
+      "revision": "992a58c1036fcf4d52cbf3313b6217b7c07b11d9",
+      "license": "BSD-3-Clause",
+      "task_origin": "Locally authored defect task discovered by comparing xfrange and frange at the fixed upstream release. No injected mutation and no claim of a registered upstream issue.",
+      "question": "Fix boltons.iterutils.xfrange so descending ranges with a negative step work consistently with frange. For example, list(xfrange(5, 0, step=-1.25)) should be [5.0, 3.75, 2.5, 1.25], with the stop excluded. Preserve the existing unusual positional API (the first argument is the start when two positional arguments are supplied), ascending ranges, one-argument ranges, zero-step ValueError, generator laziness, and empty results for ranges whose direction disagrees with the step. Add regression tests without changing existing tests.",
+      "acceptance": {"runner": "unittest", "source": "acceptance/xfrange_negative", "target": "evaluation_tests"}
+    },
+    {
+      "id": "boltons-chunked-postprocess-refactor",
+      "task_type": "refactor",
+      "source_id": "boltons",
+      "repo": "../../eval-results/real-world/repos/boltons-chunked-postprocess-refactor",
+      "repo_url": "https://github.com/mahmoud/boltons",
+      "revision": "992a58c1036fcf4d52cbf3313b6217b7c07b11d9",
+      "license": "BSD-3-Clause",
+      "task_origin": "Locally authored maintainability task against an unmodified upstream release; not a historical upstream refactor.",
+      "question": "Refactor boltons.iterutils.chunked_iter to separate chunk generation from output type conversion. Introduce a module-level private helper _chunk_postprocess(chunk, source) and route each yielded chunk through it; remove the inline lambda-based postprocessing from chunked_iter. The helper must return a str for string source, bytes for bytes source, and a list for other iterables. Keep the public chunked/chunked_iter signatures, results, fill semantics, error behavior and lazy single-pass consumption unchanged. Add focused regression tests and preserve existing tests. This is a structural refactor, so submitting unchanged code is insufficient.",
+      "acceptance": {"runner": "unittest", "source": "acceptance/chunked_refactor", "target": "evaluation_tests"}
+    }
+  ]
+}
