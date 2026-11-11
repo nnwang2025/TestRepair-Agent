@@ -1,6 +1,12 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
 .env
 db/
 logs/
@@ -8,3 +14,27 @@ logs/
 .idea/
 .tmp_maintenance_tests/
 *.bak
+.minidevagent/runs/
+.minidevagent/backups/
+.minidevagent/apply.lock
+.minidevagent/*.sqlite3
+.minidevagent/*.sqlite3-*
+.minidevagent/*.worker.lock
+**/.minidevagent/runs/
+**/.minidevagent/backups/
+**/.minidevagent/apply.lock
+**/.minidevagent/*.sqlite3
+**/.minidevagent/*.sqlite3-*
+**/.minidevagent/*.worker.lock
+eval-results/
+# Evaluator-only benchmark answers. These stay on the evaluation machine and
+# are intentionally excluded from the public repository.
+evals/**/oracle/
+evals/**/oracle_*/
+evals/real_world/acceptance/
+evals/real_world/reference_solutions.py
+evals/testrepair/validation-results.json
+# Historical E2E screenshot contains a local checkout path; keep it locally.
+docs/assets/round9-ui-e2e.png
+# Local source snapshot, not part of the repository
+TestRepairAgent_Source.zip
