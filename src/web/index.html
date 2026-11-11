@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>TestRepair Agent · 本地任务控制台</title>
+  <link rel="icon" href="/ui/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/ui/assets/app.css">
+  <script src="/ui/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">TR</div>
+      <div class="brand-text">
+        <h1>TestRepair Agent</h1>
+        <p>本地可信 Python 修复任务控制台</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="connection-pill" id="service-status" title="任务服务状态">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="service-status-text">正在连接…</span>
+      </span>
+      <a class="button ghost small" href="/docs" target="_blank" rel="noreferrer">API 文档</a>
+      <button class="button ghost small" id="refresh-all" type="button">刷新</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="任务列表">
+      <button class="button primary block" id="new-task-btn" type="button">
+        <span aria-hidden="true">＋</span> 新建修复任务
+      </button>
+
+      <div class="list-toolbar">
+        <label class="field compact" for="status-filter">
+          <span>状态筛选</span>
+          <select id="status-filter">
+            <option value="">全部状态</option>
+            <option value="queued">排队中</option>
+            <option value="running">执行中</option>
+            <option value="cancelling">取消中</option>
+            <option value="completed">已完成</option>
+            <option value="needs_review">等待审批</option>
+            <option value="approved">已批准</option>
+            <option value="applied">已应用</option>
+            <option value="rejected">已拒绝</option>
+            <option value="interrupted">已中断</option>
+            <option value="timed_out">已超时</option>
+            <option value="failed">失败</option>
+            <option value="blocked">受阻</option>
+            <option value="budget_exhausted">预算耗尽</option>
+            <option value="inconsistent">状态不一致</option>
+            <option value="cancelled">已取消</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="task-list" id="task-list" aria-live="polite"></div>
+      <div class="empty small-empty" id="list-empty" hidden>
+        <p>暂无任务</p>
+        <p class="muted">点击“新建修复任务”提交第一个任务。</p>
+      </div>
+      <button class="button ghost block" id="load-more" type="button" hidden>加载更多</button>
+      <p class="list-count" id="list-count"></p>
+    </aside>
+
+    <main class="workspace" id="main">
+      <section class="welcome" id="welcome">
+        <div class="welcome-art" aria-hidden="true">
+          <span class="node n1">Supervisor</span>
+          <span class="node n2">Planner</span>
+          <span class="node n3">Engineer</span>
+          <span class="node n4">Reviewer</span>
+          <span class="node n5">Tests</span>
+        </div>
+        <p class="eyebrow">PERR · 本地单用户</p>
+        <h2>从一个修复目标开始</h2>
+        <p class="lead">
+          选择受控目录内的 Python 项目，提交任务后实时查看角色协作、工具调用、
+          Attempt、测试与独立审查。补丁只有在人工批准并确认应用后才会写入项目。
+        </p>
+        <div class="welcome-actions">
+          <button class="button primary" id="welcome-new-task" type="button">新建修复任务</button>
+          <a class="button ghost" href="/docs" target="_blank" rel="noreferrer">查看 API</a>
+        </div>
+        <div class="notice-grid">
+          <div><strong>安全边界</strong><span>项目仅来自 <code>AGENT_PROJECT_ROOT</code>；不提供任意宿主文件浏览。</span></div>
+          <div><strong>人工门禁</strong><span>UI 不会自动批准或应用补丁，写入仍走 <code>Workspace.apply</code>。</span></div>
+          <div><strong>诚实恢复</strong><span>“安全重试”是完整重新执行，不是模型断点续跑。</span></div>
+        </div>
+      </section>
+
+      <section class="loading-task" id="loading-task" hidden aria-live="polite">
+        <div class="skeleton wide"></div>
+        <div class="skeleton-grid">
+          <div class="skeleton"></div><div class="skeleton"></div>
+          <div class="skeleton"></div><div class="skeleton"></div>
+        </div>
+        <div class="skeleton tall"></div>
+      </section>
+
+      <article class="task-view" id="task-view" hidden>
+        <header class="task-header">
+          <div class="task-heading">
+            <a class="back-link" href="#/tasks">← 返回任务列表</a>
+            <div class="title-row">
+              <h2 id="task-title">任务</h2>
+              <span class="badge" id="task-status">未知</span>
+              <span class="badge subtle" id="task-recovery"></span>
+            </div>
+            <p class="task-id mono" id="task-id-line"></p>
+          </div>
+          <div class="task-actions" id="task-actions"></div>
+        </header>
+
+        <div class="banner" id="attention-banner" hidden></div>
+
+        <section class="summary-grid" aria-label="任务概览">
+          <div class="stat-card">
+            <span class="stat-label">当前阶段</span>
+            <strong id="phase">—</strong>
+            <small id="phase-detail"></small>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">受控项目</span>
+            <strong id="project-name">—</strong>
+            <small class="mono ellipsis" id="project-path" title=""></small>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">执行引擎</span>
+            <strong id="engine-name">—</strong>
+            <small id="run-label"></small>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">预算</span>
+            <strong id="budget">—</strong>
+            <small id="budget-detail"></small>
+          </div>
+        </section>
+
+        <section class="card error-card" id="error-card" hidden>
+          <div class="card-heading">
+            <h3>需要关注</h3>
+            <span class="badge error">error</span>
+          </div>
+          <p id="error-text"></p>
+          <p class="muted" id="error-hint" hidden></p>
+        </section>
+
+        <section class="card result-card" id="result-card">
+          <div class="card-heading">
+            <h3>执行结果</h3>
+            <span class="badge subtle" id="run-status">无 Run</span>
+          </div>
+          <dl class="detail-list">
+            <div><dt>修复目标</dt><dd id="objective-text"></dd></div>
+            <div><dt>终止原因</dt><dd id="termination-text">—</dd></div>
+            <div><dt>项目 revision</dt><dd class="mono" id="project-revision">—</dd></div>
+            <div><dt>候选 revision</dt><dd class="mono" id="candidate-revision">—</dd></div>
+          </dl>
+          <div class="checks-block">
+            <h4>测试结果</h4>
+            <div id="test-checks" class="check-list"></div>
+          </div>
+          <details class="raw-details" id="answer-details" hidden>
+            <summary>查看 Agent 结论</summary>
+            <pre id="answer-text"></pre>
+          </details>
+        </section>
+
+        <section class="card timeline-card">
+          <div class="card-heading wrap">
+            <div>
+              <h3>执行时间线</h3>
+              <p class="muted small">历史事件来自 SQLite；实时事件来自只读 SSE，不改变任务状态。</p>
+            </div>
+            <div class="stream-state" id="stream-state">
+              <span class="dot" aria-hidden="true"></span>
+              <span id="stream-state-text">未连接</span>
+            </div>
+          </div>
+          <div class="timeline-toolbar">
+            <label class="field compact" for="event-type-filter">
+              <span>事件类型</span>
+              <select id="event-type-filter">
+                <option value="all">全部</option>
+                <option value="status">状态</option>
+                <option value="approval">审批</option>
+                <option value="error">错误</option>
+                <option value="trace">Trace</option>
+              </select>
+            </label>
+            <label class="field compact" for="role-filter">
+              <span>角色</span>
+              <select id="role-filter"><option value="all">全部角色</option></select>
+            </label>
+            <label class="toggle" for="auto-scroll">
+              <input type="checkbox" id="auto-scroll" checked>
+              <span>自动滚动</span>
+            </label>
+            <button class="button ghost small" id="load-older" type="button" hidden>加载更早事件</button>
+            <span class="timeline-count" id="timeline-count"></span>
+          </div>
+          <div class="timeline" id="timeline" role="log" aria-live="polite" aria-relevant="additions"></div>
+          <div class="empty timeline-empty" id="timeline-empty" hidden>
+            <p>还没有事件</p>
+            <p class="muted">任务开始后，角色协作、工具调用和测试记录会出现在这里。</p>
+          </div>
+        </section>
+
+        <section class="card" id="approval-section">
+          <div class="card-heading">
+            <h3>补丁与人工审批</h3>
+            <span class="badge subtle">Reviewer 门禁保留</span>
+          </div>
+          <p class="muted small">
+            批准只表示人工同意，不会写入项目；应用会再次校验源文件指纹、候选 revision 与
+            <code>patch_id</code>。UI 不会自动批准或自动应用。
+          </p>
+          <div id="approval-list" class="approval-list"></div>
+          <div class="empty" id="approval-empty" hidden>
+            <p>暂无候选补丁</p>
+            <p class="muted">只有通过验证的候选补丁才会进入审批区。</p>
+          </div>
+        </section>
+
+        <section class="card" id="attempts-section">
+          <div class="card-heading">
+            <h3>Attempt 时间线</h3>
+            <span class="muted small" id="attempts-count"></span>
+          </div>
+          <div id="attempt-list" class="attempt-list"></div>
+          <div class="empty" id="attempts-empty" hidden>
+            <p>暂无 Attempt</p>
+            <p class="muted">RepairContract 模式下，每次受控编辑与测试会记录在这里。</p>
+          </div>
+        </section>
+      </article>
+    </main>
+  </div>
+
+  <dialog class="modal task-modal" id="task-dialog" aria-labelledby="task-dialog-title">
+    <form id="task-form" novalidate>
+      <header class="modal-heading">
+        <div>
+          <p class="eyebrow">新任务</p>
+          <h2 id="task-dialog-title">提交修复任务</h2>
+        </div>
+        <button class="icon-button" type="button" id="close-task-dialog" aria-label="关闭">×</button>
+      </header>
+
+      <div class="modal-body">
+        <div class="form-grid">
+          <label class="field full" for="project-select">
+            <span>受控项目 <em>必填</em></span>
+            <select id="project-select" required></select>
+            <small class="muted" id="project-hint">正在读取 AGENT_PROJECT_ROOT…</small>
+          </label>
+          <label class="field" for="engine-select">
+            <span>执行引擎</span>
+            <select id="engine-select">
+              <option value="auto">auto（沿用服务配置）</option>
+              <option value="multiagent">multiagent</option>
+              <option value="autonomous">autonomous</option>
+              <option value="legacy">legacy</option>
+            </select>
+          </label>
+          <label class="field" for="timeout-input">
+            <span>任务超时（秒）</span>
+            <input id="timeout-input" type="number" min="1" max="3600" value="300" required>
+          </label>
+          <label class="field full" for="objective-input">
+            <span>修复目标 <em>必填</em></span>
+            <textarea id="objective-input" rows="5" maxlength="30000" required
+              placeholder="描述失败现象、期望行为和可接受的修复范围。不要粘贴模型凭据。"></textarea>
+            <small class="muted"><span id="objective-count">0</span> / 30000</small>
+          </label>
+        </div>
+
+        <details class="advanced" id="contract-details">
+          <summary>测试范围与 RepairContract（可选）</summary>
+          <p class="muted small">
+            仅在 multiagent 下可用。启用后必须同时填写目标测试与回归测试；契约由后端重新校验并封印，
+            UI 不能放宽受保护路径或 Reviewer 门禁。
+          </p>
+          <label class="toggle" for="contract-enabled">
+            <input type="checkbox" id="contract-enabled">
+            <span>使用 RepairContract 约束测试与可编辑路径</span>
+          </label>
+          <div class="form-grid contract-fields" id="contract-fields" hidden>
+            <label class="field full" for="target-tests">
+              <span>目标测试 <em>启用契约时必填</em></span>
+              <textarea id="target-tests" rows="3" placeholder="tests/test_auth.py::test_login&#10;tests/test_database.py"></textarea>
+              <small class="muted">每行或用英文逗号分隔。支持 pytest/unittest 标识风格。</small>
+            </label>
+            <label class="field full" for="regression-tests">
+              <span>回归测试 <em>启用契约时必填</em></span>
+              <textarea id="regression-tests" rows="3" placeholder="tests/"></textarea>
+            </label>
+            <label class="field full" for="allowed-paths">
+              <span>允许编辑路径（可选）</span>
+              <textarea id="allowed-paths" rows="2" placeholder="src/auth.py&#10;src/database/"></textarea>
+              <small class="muted">留空表示由运行时和现有写入门禁决定；测试与配置文件始终受保护。</small>
+            </label>
+            <label class="field" for="max-attempts">
+              <span>最大 Attempts</span>
+              <input id="max-attempts" type="number" min="1" max="100" value="3">
+            </label>
+            <label class="field" for="max-test-runs">
+              <span>最大测试运行次数</span>
+              <input id="max-test-runs" type="number" min="0" max="1000" value="6">
+            </label>
+            <label class="field" for="max-contract-seconds">
+              <span>契约最大秒数</span>
+              <input id="max-contract-seconds" type="number" min="0" max="3600" value="300">
+            </label>
+          </div>
+        </details>
+
+        <label class="toggle trust-check" for="trust-confirm">
+          <input type="checkbox" id="trust-confirm">
+          <span>
+            我确认该项目位于受控目录且可信。本机测试仍以当前用户权限运行
+            <code>local-trusted</code> 后端；Docker 容器隔离未在本机验证。
+          </span>
+        </label>
+
+        <p class="form-error" id="task-form-error" role="alert" hidden></p>
+      </div>
+
+      <footer class="modal-footer">
+        <button class="button ghost" type="button" id="cancel-task-dialog">取消</button>
+        <button class="button primary" type="submit" id="submit-task-btn">提交任务</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog class="modal confirm-modal" id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="modal-heading">
+      <h2 id="confirm-title">确认操作</h2>
+      <button class="icon-button" type="button" id="confirm-close" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p id="confirm-message"></p>
+      <label class="field" id="confirm-reason-wrap" for="confirm-reason" hidden>
+        <span>原因（可选）</span>
+        <textarea id="confirm-reason" rows="3" maxlength="4000"
+          placeholder="记录拒绝或人工处理的原因，便于审计。"></textarea>
+      </label>
+      <p class="form-error" id="confirm-error" role="alert" hidden></p>
+    </div>
+    <footer class="modal-footer">
+      <button class="button ghost" type="button" id="confirm-cancel">取消</button>
+      <button class="button primary" type="button" id="confirm-ok">确认</button>
+    </footer>
+  </dialog>
+
+  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>
