@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import tokenize
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,13 @@ def list_files(project_path: str, extensions: tuple[str, ...] = (".py",)) -> lis
     root = Path(normalize_project_path(project_path))
     files: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [dirname for dirname in dirnames if dirname not in IGNORED_DIRS and not dirname.startswith(".")]
+        dirnames[:] = [dirname for dirname in dirnames if dirname not in IGNORED_DIRS and not dirname.startswith(".")
+                       and not (Path(dirpath) / dirname).is_symlink()
+                       and not getattr(Path(dirpath) / dirname, "is_junction", lambda: False)()]
         for filename in filenames:
             if filename.startswith("."):
+                continue
+            if (Path(dirpath) / filename).is_symlink():
                 continue
             if Path(filename).suffix in extensions:
                 files.append(str(Path(dirpath, filename).relative_to(root)))
@@ -38,6 +43,9 @@ def read_file(project_path: str, file_path: str) -> str:
     path = resolve_safe_path(project_path, file_path)
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"文件不存在：{file_path}")
+    if path.suffix == ".py":
+        with tokenize.open(path) as handle:
+            return handle.read()
     return path.read_text(encoding="utf-8")
 
 

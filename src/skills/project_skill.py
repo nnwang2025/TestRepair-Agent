@@ -72,10 +72,23 @@ class ProjectOverviewSkill(BaseSkill):
         preferred = ["src/main.py", "src/runtime/harness.py", "src/skills/registry.py", "src/agents/planner_agent.py", "src/agents/answer_agent.py", "src/api/app.py"]
         selected = [normalized[path] for path in preferred if path in normalized]
         selected.extend(path for path in files if path not in selected and any(part in path.replace("\\", "/") for part in ["src/runtime/", "src/skills/", "src/memory/"]))
+        # Real repositories need no MiniDevAgent-specific directory names.
+        # Keep existing preferences, then fill with entry/package modules and
+        # ordinary source files before tests, always respecting the same limit.
+        def priority(path: str) -> tuple[int, int, int, str]:
+            parts = path.replace("\\", "/").split("/")
+            name = parts[-1]
+            is_test = any(part.lower() in {"tests", "test", "testing"} for part in parts[:-1]) or name.startswith("test_") or name.endswith("_test.py")
+            entry = {"__main__.py": 0, "main.py": 1, "app.py": 2, "__init__.py": 3}.get(name, 4)
+            return int(is_test), entry, len(parts), path
+
+        selected.extend(path for path in sorted(files, key=priority) if path not in selected)
         return selected[:12] if len(files) > 12 else files
 
     def _purpose(self, files: list[str]) -> str:
         normalized = [path.replace("\\", "/") for path in files]
+        if "src/runtime/multiagent.py" in normalized and "src/runtime/skill_bridge.py" in normalized:
+            return "项目包含多 Agent 协作运行时与 Skill 接入层，可从 Harness 的引擎选择进一步确认实际执行入口。"
         if any(path.startswith("src/agents/") for path in normalized) and any(path.startswith("src/skills/") for path in normalized):
             return "这是一个本地代码工程 Agent：PlannerAgent 分类问题，SkillRouter 选择技能，技能调用文件/AST/检索/记忆工具，ContextManager 裁剪证据，AnswerAgent 输出中文回答。"
         if {"main.py", "auth.py", "database.py"}.issubset(set(normalized)):
@@ -109,7 +122,7 @@ class ProjectOverviewSkill(BaseSkill):
         if "answer" in lower:
             return "把技能结果整理成统一中文回答。"
         if "harness" in lower:
-            return "运行时编排层，串联 Planner、SkillRouter、ContextManager 和 AnswerAgent。"
+            return "运行时编排层，负责会话、执行入口和结果交付。"
         if "memory" in lower:
             return "冷/热记忆、索引或检索能力。"
         if "skill" in lower:

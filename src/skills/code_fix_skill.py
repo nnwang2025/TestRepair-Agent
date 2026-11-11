@@ -23,6 +23,8 @@ class CodeFixSkill(CodeEditSkill):
 
     def run(self, question: str, context: dict[str, Any], runtime_state: Any) -> dict[str, Any]:
         self.bind(runtime_state)
+        if "proposed_content" in context:
+            return self._proposed_edit(context)
         mcp = create_mcp_client(self.project_path)
 
         # 1. Identify target from traceback first, then fall back to symbol extraction
@@ -77,7 +79,7 @@ class CodeFixSkill(CodeEditSkill):
         answer_lines = [
             "已生成修复 patch 预览，尚未写入文件。",
             f"修复摘要: {summary}",
-            "验证计划：应用后运行 python -m compileall；如存在 tests，再运行 pytest。",
+            "legacy 模式仅做候选语法检查；完整行为验证请使用 autonomous 模式。",
             "如需应用，请在 CLI 中输入 yes 确认。",
             "",
             patch["diff"],

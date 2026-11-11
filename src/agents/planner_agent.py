@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,7 +34,7 @@ RULE_PATTERNS: list[tuple[list[str], str, str]] = [
         "问题询问历史决策、代码变更历史或团队讨论记录。",
     ),
     (
-        ["issue", "bug 记录", "报错记录", "出了什么问题", "故障排查",
+        ["issue", "bug 记录", "bug 怎么解决", "报错记录", "出了什么问题", "故障排查",
          "部署日志", "上线记录", "生产环境", "staging 环境",
          "出现过什么错误", "发生过什么故障"],
         "problem_trace",
@@ -48,7 +49,7 @@ RULE_PATTERNS: list[tuple[list[str], str, str]] = [
         "问题包含错误/traceback 关键词，进入代码修复流程。",
     ),
     (
-        ["修改代码", "增加功能", "删除代码", "重构代码", "优化代码",
+        ["修改代码", "增加功能", "删除代码", "重构", "优化", "增加", "添加", "实现", "升级依赖",
          "添加校验", "异常处理", "change code", "edit code", "refactor code",
          "optimize code"],
         "code_edit",
@@ -144,7 +145,13 @@ class PlannerAgent:
         if task_type not in TASK_TYPES:
             return None
         # Normalize confidence
-        confidence = float(parsed.get("confidence", 0.5))
+        try:
+            confidence = float(parsed.get("confidence", 0.5))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(confidence):
+            return None
+        confidence = max(0.0, min(1.0, confidence))
         return {
             "task_type": task_type,
             "search_tokens": self._dedupe(parsed.get("search_tokens", [])),

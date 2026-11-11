@@ -61,6 +61,8 @@ class ChatResponse:
     content: str | None  # Text content (may be None if only tool calls)
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str = "stop"  # "stop", "tool_calls", "length"
+    usage: dict[str, int] | None = None
+    error: str | None = None
 
 
 class LLMClient:
@@ -80,7 +82,28 @@ class LLMClient:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.settings.openai_api_key)
+        return bool(self.settings.openai_api_key) and not self.settings.tool_only
+
+    def _tool_options(self) -> dict[str, Any]:
+        """Provider extensions are explicit opt-ins; portable defaults stay unchanged."""
+        options: dict[str, Any] = {}
+        if self.settings.llm_enable_thinking is not None:
+            options["extra_body"] = {"enable_thinking": self.settings.llm_enable_thinking}
+        if self.settings.llm_max_output_tokens is not None:
+            options["max_tokens"] = self.settings.llm_max_output_tokens
+        return options
+
+    @staticmethod
+    def _safe_error(exc: Exception) -> str:
+        """Do not put raw provider bodies, credentials or URLs in traces/logs."""
+        name = type(exc).__name__
+        messages = {"APITimeoutError": "Request timed out", "APIConnectionError": "Connection failed",
+                    "AuthenticationError": "Authentication failed", "PermissionDeniedError": "Access denied",
+                    "RateLimitError": "Provider rate or quota limit", "BadRequestError": "Provider rejected request parameters",
+                    "NotFoundError": "Endpoint or model unavailable"}
+        message = messages.get(name, "Model request could not be completed")
+        status = getattr(exc, "status_code", None)
+        return f"{name}: {message}" + (f" (HTTP {status})" if isinstance(status, int) else "")
 
     def _create_client(self, timeout: float = 60.0):
         """Create an OpenAI client instance. Returns None if SDK unavailable."""
@@ -89,7 +112,7 @@ class LLMClient:
         try:
             from openai import OpenAI
         except Exception as exc:
-            logger.warning("openai SDK 不可用，跳过 LLM 调用: %s", exc)
+            logger.warning("openai SDK 不可用，跳过 LLM 调用: %s", self._safe_error(exc))
             return None
 
         kwargs: dict[str, Any] = {
@@ -103,7 +126,7 @@ class LLMClient:
         try:
             return OpenAI(**kwargs)
         except Exception as exc:
-            logger.warning("OpenAI client 创建失败: %s", exc)
+            logger.warning("OpenAI client 创建失败: %s", self._safe_error(exc))
             return None
 
     # ── basic chat (legacy) ──────────────────────────────────────
@@ -135,7 +158,7 @@ class LLMClient:
             response = client.chat.completions.create(**request)
             return response.choices[0].message.content or ""
         except Exception as exc:
-            logger.warning("LLM 调用失败: %s", exc)
+            logger.warning("LLM 调用失败: %s", self._safe_error(exc))
             return ""
 
     def chat_json(
@@ -182,7 +205,7 @@ class LLMClient:
             response = client.chat.completions.create(**request)
             return response.choices[0].message.content or ""
         except Exception as exc:
-            logger.warning("LLM chat_with_history 失败: %s", exc)
+            logger.warning("LLM chat_with_history 失败: %s", self._safe_error(exc))
             return ""
 
     # ── tool calling (core of agentic behavior) ───────────────────
@@ -216,6 +239,7 @@ class LLMClient:
             "temperature": 0,
             "tools": [t.to_openai() for t in tools],
             "tool_choice": tool_choice,
+            **self._tool_options(),
         }
 
         try:
@@ -233,10 +257,12 @@ class LLMClient:
                 content=msg.content,
                 tool_calls=tool_calls,
                 finish_reason=finish,
+                usage=self._usage(response),
             )
         except Exception as exc:
-            logger.warning("LLM tool calling 失败: %s", exc)
-            return ChatResponse(content="", finish_reason="stop")
+            error = self._safe_error(exc)
+            logger.warning("LLM tool calling 失败: %s", error)
+            return ChatResponse(content="", finish_reason="error", error=error)
 
     def chat_with_tools_multi_turn(
         self,
@@ -260,6 +286,7 @@ class LLMClient:
             "temperature": 0,
             "tools": [t.to_openai() for t in tools],
             "tool_choice": tool_choice,
+            **self._tool_options(),
         }
 
         try:
@@ -277,10 +304,24 @@ class LLMClient:
                 content=msg.content,
                 tool_calls=tool_calls,
                 finish_reason=finish,
+                usage=self._usage(response),
             )
         except Exception as exc:
-            logger.warning("LLM multi-turn tool calling 失败: %s", exc)
-            return ChatResponse(content="", finish_reason="stop")
+            error = self._safe_error(exc)
+            logger.warning("LLM multi-turn tool calling 失败: %s", error)
+            return ChatResponse(content="", finish_reason="error", error=error)
+
+    @staticmethod
+    def _usage(response: Any) -> dict[str, int] | None:
+        raw = getattr(response, "usage", None)
+        if raw is None:
+            return None
+        result = {}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = getattr(raw, key, None)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                result[key] = value
+        return result or None
 
     # ── ReAct loop helper ─────────────────────────────────────────
 

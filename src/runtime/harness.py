@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
 from pathlib import Path
+import threading
 from typing import Any
+import uuid
 
 from ..agents.answer_agent import AnswerAgent
 from ..agents.planner_agent import PlannerAgent
-from ..agents.reflection_agent import ReflectionAgent
-from ..graph import AgentGraph
+from ..config import load_settings
 from ..ingestion.pipeline import IngestionPipeline
 from ..memory.code_index import CodeIndex
 from ..memory.cold_memory import ColdMemory
@@ -16,24 +21,21 @@ from ..skills.registry import SkillRouter
 from ..tools.file_tools import build_project_index, normalize_project_path
 from ..utils.logger import get_logger
 from .context_manager import ContextManager
-from .patch_generator import PatchManager
 from .state import SessionState
+from .test_execution import create_test_backend
 
 
-# Tasks where PERR loop adds value vs single-pass tasks.
-PERR_TASK_TYPES = {"code_edit", "code_fix", "dependency_trace", "problem_trace"}
-MAX_REFINE_ROUNDS = 3
+class SessionBusyError(RuntimeError):
+    """A session cannot execute, replace or apply two tasks concurrently."""
 
 
 class HarnessRuntime:
-    """Master orchestrator implementing the PERR paradigm.
+    """Session and delivery boundary for the adaptive engineering executor.
 
-    Plan → Execute → Verify → Reflect → Refine (loop)
-           ↑__________________________________|
-
-    Simple tasks (project_overview, function_analysis, etc.) run single-pass.
-    Complex tasks (code_edit, code_fix, dependency_trace) use the full PERR loop
-    with structured reflection and up to MAX_REFINE_ROUNDS refinement rounds.
+    Auto uses the multi-agent supervisor when a model is configured. Without one it retains
+    read-only legacy analysis; demo-specific rule edits require explicit legacy
+    selection. Only apply_pending_patch commits a reviewed change set.
+    Sessions and locks are process local, including when Redis is enabled.
     """
 
     def __init__(self) -> None:
@@ -42,343 +44,283 @@ class HarnessRuntime:
         self.planner = PlannerAgent()
         self.skill_router = SkillRouter()
         self.answer_agent = AnswerAgent()
-        self.reflection_agent = ReflectionAgent()
-        self.graph = AgentGraph()
+        self.settings = load_settings()
+        self.test_backend = create_test_backend(
+            self.settings.agent_test_backend,
+            python_executable=self.settings.agent_python,
+            allow_commands=self.settings.agent_allow_commands,
+            docker_executable=self.settings.agent_test_docker,
+            image=self.settings.agent_test_image,
+            cpus=self.settings.agent_test_cpus,
+            memory=self.settings.agent_test_memory,
+            pids_limit=self.settings.agent_test_pids,
+        )
+        self._registry_lock = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
 
-    # ── Session management ───────────────────────────────────────
+    @contextmanager
+    def _session_guard(self, session_id: str):
+        if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
+            raise ValueError("session_id must contain 1–128 characters")
+        with self._registry_lock:
+            lock = self._locks.setdefault(session_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise SessionBusyError("会话正在执行任务，请等待完成后再操作。")
+        try:
+            yield
+        finally:
+            lock.release()
 
     def create_session(self, project_path: str, session_id: str) -> dict[str, Any]:
-        root = normalize_project_path(project_path)
-        path_obj = Path(root)
-        if not path_obj.exists() or not path_obj.is_dir():
-            raise FileNotFoundError(f"项目路径不存在：{project_path}")
-        project_index = build_project_index(root)
+        with self._session_guard(session_id):
+            root = normalize_project_path(project_path)
+            if not Path(root).is_dir():
+                raise FileNotFoundError(f"项目路径不存在：{project_path}")
+            if session_id in self.sessions:
+                state = self.sessions[session_id]
+                if state.project_path != root:
+                    raise ValueError("会话已绑定其他项目，请使用新的 session_id。")
+                return self._session_info(state)
+            index = build_project_index(root)
+            cold_memory = ColdMemory.from_project(root)
+            ingested = IngestionPipeline().ingest_all(root)
+            cold_memory.records.extend(ingested["records"])
+            from ..memory.chunk_builder import build_episodic_chunks
+            cold_memory.chunks = build_episodic_chunks(cold_memory.records)
+            hot_memory = HotMemory()
+            backend = RedisMemoryBackend.connect(session_id)
+            if backend.is_redis:
+                hot_memory.bind_redis(backend)
+            state = SessionState(
+                project_path=root, session_id=session_id, hot_memory=hot_memory,
+                cold_memory=cold_memory, code_index=CodeIndex(root=root, files=index["files"]),
+                metadata={"redis_backend": backend, "ingestion_summary": ingested["by_source"]},
+            )
+            self.sessions[session_id] = state
+            return self._session_info(state, index)
 
-        # Build cold memory: load memory files + ingest multi-source data
-        cold_memory = ColdMemory.from_project(root)
-        ingestion = IngestionPipeline()
-        ingested = ingestion.ingest_all(root)
-        for record in ingested["records"]:
-            cold_memory.records.append(record)
+    def close_session(self, session_id: str) -> bool:
+        """Release a process-local session after an isolated task execution."""
+        with self._session_guard(session_id):
+            state = self.sessions.pop(session_id, None)
+            if state is None:
+                return False
+            self._clear_pending(state)
+            return True
 
-        # Rebuild chunks to include ingested records
-        from ..memory.chunk_builder import build_episodic_chunks
-        cold_memory.chunks = build_episodic_chunks(cold_memory.records)
-
-        # Hot memory with optional Redis persistence
-        hot_memory = HotMemory()
-        redis_backend = RedisMemoryBackend.connect(session_id)
-        if redis_backend.is_redis:
-            hot_memory.bind_redis(redis_backend)
-
-        state = SessionState(
-            project_path=root,
-            session_id=session_id,
-            hot_memory=hot_memory,
-            cold_memory=cold_memory,
-            code_index=CodeIndex(root=root, files=project_index["files"]),
-            metadata={"redis_backend": redis_backend},
-        )
-        self.sessions[session_id] = state
-        self.logger.info(
-            "Created session %s | memory: %d records (%s) | redis: %s",
-            session_id, ingested["total_records"],
-            ", ".join(f"{k}={v}" for k, v in ingested["by_source"].items()) or "none",
-            redis_backend.health().get("backend", "unknown"),
-        )
+    def _session_info(self, state: SessionState, index=None) -> dict[str, Any]:
         return {
-            "session_id": session_id,
-            "project_path": root,
-            "project_index": project_index,
-            "ingestion_summary": ingested["by_source"],
-            "redis": redis_backend.health(),
+            "session_id": state.session_id, "project_path": state.project_path,
+            "project_index": index or build_project_index(state.project_path),
+            "ingestion_summary": state.metadata.get("ingestion_summary", {}),
+            "redis": state.metadata["redis_backend"].health(),
         }
 
-    # ── Main entry point ─────────────────────────────────────────
-
-    def ask(self, session_id: str, question: str) -> dict[str, Any]:
-        """Process a user question through the agent pipeline.
-
-        Uses PERR (Plan→Execute→Reflect→Refine) for complex tasks,
-        single-pass pipeline for simple tasks.
-        """
-        if session_id not in self.sessions:
-            raise KeyError(f"会话不存在：{session_id}。请先调用 /session/create 创建会话。")
-
-        state = self.sessions[session_id]
-        state.agent_trace = []
-        state.hot_memory.add_message(question)
-
-        # ── PHASE 1: PLAN ──
-        plan = self.planner.plan(question)
-        state.record_trace("规划", {
-            "task_type": plan["task_type"],
-            "complexity": plan.get("complexity", "simple"),
-            "sub_tasks": plan.get("sub_tasks", []),
-            "reason": plan["reason"],
-            "planner": plan.get("planner", "rule"),
-            "confidence": plan.get("confidence", 0.5),
-        })
-
-        use_perr = plan["task_type"] in PERR_TASK_TYPES and plan.get("complexity") in {"moderate", "complex"}
-
-        if use_perr:
-            result = self._run_perr_loop(question, plan, state)
-        else:
-            result = self._run_single_pass(question, plan, state)
-
-        return result
-
-    # ── PERR Loop (complex tasks) ────────────────────────────────
-
-    def _run_perr_loop(
-        self, question: str, plan: dict[str, Any], state: SessionState
-    ) -> dict[str, Any]:
-        """Full Plan→Execute→Verify→Reflect→Refine cycle."""
-        self.logger.info("Starting PERR loop for task_type=%s", plan["task_type"])
-
-        current_plan = plan
-        all_reflections: list[dict[str, Any]] = []
-        refinement_round = 0
-
-        while refinement_round <= MAX_REFINE_ROUNDS:
-            # ── EXECUTE ──
-            skill_result = self._execute_skill(question, current_plan, state)
-            state.record_trace("执行", {
-                "round": refinement_round + 1,
-                "tools": skill_result.get("tools_used", []),
-                "files_used": skill_result.get("files_used", []),
-            })
-            state.record_trace("观察结果", skill_result.get("trace_observation", {}))
-
-            # ── VERIFY ──
-            verify_result = self._verify_execution(skill_result, state)
-            state.record_trace("验证", verify_result if verify_result else {"note": "无额外验证步骤"})
-
-            # ── REFLECT ──
-            reflection = self.reflection_agent.reflect(
-                question=question,
-                plan=current_plan,
-                execution_result=skill_result,
-                verification_result=verify_result,
-                retry_count=refinement_round,
-                max_retries=MAX_REFINE_ROUNDS,
-            )
-            all_reflections.append(reflection.to_dict())
-            state.record_trace("反思", reflection.to_dict())
-
-            if reflection.success and reflection.confidence >= 0.85:
-                self.logger.info("PERR: success after %d rounds", refinement_round + 1)
-                break
-
-            if not reflection.should_retry:
-                self.logger.info(
-                    "PERR: stopping at round %d (should_retry=False, confidence=%.2f)",
-                    refinement_round + 1, reflection.confidence,
+    def ask(self, session_id: str, question: str, engine: str | None = None,
+            repair_contract: Any | None = None,
+            max_seconds: float | None = None,
+            cancel_check: Any | None = None) -> dict[str, Any]:
+        with self._session_guard(session_id):
+            if session_id not in self.sessions:
+                raise KeyError("会话不存在，请先创建会话。")
+            if not isinstance(question, str) or not question.strip() or len(question) > 30000:
+                raise ValueError("question must contain 1–30000 characters")
+            selected = engine or self.settings.agent_engine
+            if selected not in {"auto", "multiagent", "autonomous", "legacy"}:
+                raise ValueError("engine must be auto, multiagent, autonomous or legacy")
+            if repair_contract is not None and selected in {"autonomous", "legacy"}:
+                raise ValueError("A RepairContract requires the multiagent TestRepair mode")
+            state = self.sessions[session_id]
+            if state.metadata.get("pending_patch"):
+                raise ValueError("已有待审查补丁，请先应用或丢弃，再开始下一项任务。")
+            state.agent_trace = []
+            state.hot_memory.add_message(question)
+            available = self.planner.llm.enabled
+            if selected in {"multiagent", "autonomous"} or (selected == "auto" and available):
+                active_engine = "multiagent" if selected == "auto" else selected
+                if not available:
+                    result = self._unavailable(active_engine)
+                else:
+                    if active_engine == "multiagent":
+                        from .multiagent import MultiAgentRunner
+                        runner_type = MultiAgentRunner
+                        extra = {"max_worker_steps": self.settings.agent_worker_max_steps}
+                    else:
+                        from .autonomous import AutonomousRunner
+                        runner_type = AutonomousRunner
+                        extra = {}
+                    runner_kwargs: dict[str, Any] = {}
+                    if cancel_check is not None:
+                        runner_kwargs["cancel_check"] = cancel_check
+                    runner = runner_type(
+                        llm=self.planner.llm, max_steps=self.settings.agent_max_steps,
+                        max_seconds=(min(max_seconds, self.settings.agent_max_seconds)
+                                     if max_seconds is not None
+                                     else self.settings.agent_max_seconds),
+                        max_context_chars=self.settings.agent_max_context_chars,
+                        allow_commands=self.settings.agent_allow_commands,
+                        python_executable=self.settings.agent_python,
+                        test_backend=self.test_backend,
+                        **extra, **runner_kwargs,
+                    )
+                    # Planning happens inside the loop, from repository observations.
+                    run_kwargs: dict[str, Any] = {
+                        "plan": {"recent_context": [m[:2000] for m in state.hot_memory.get_recent_context(5)],
+                                 "active_files": state.hot_memory.get_active_files(10),
+                                 "previous_result": state.metadata.get("previous_result", {})},
+                        "memory_records": state.cold_memory.records,
+                    }
+                    if repair_contract is not None:
+                        run_kwargs["repair_contract"] = repair_contract
+                    result = runner.run(question, state.project_path, **run_kwargs)
+            else:
+                plan = self.planner.plan(question)
+                if selected == "auto" and plan["task_type"] in {"code_edit", "code_fix"}:
+                    result = self._unavailable()
+                else:
+                    result = self._run_legacy(question, plan, state)
+            result.setdefault("run_id", uuid.uuid4().hex)
+            result.setdefault("engine", {"MultiAgentEngineering": "multiagent", "AutonomousEngineering": "autonomous"}.get(result.get("skill"), "legacy"))
+            result.setdefault("status", "needs_review")
+            state.agent_trace = result.get("agent_trace", [])
+            state.metadata["previous_result"] = {"status": result["status"], "answer": result.get("answer", "")[:3000],
+                                                 "files_used": result.get("files_used", [])[:20]}
+            for file_path in result.get("files_used", []):
+                state.hot_memory.add_file(file_path)
+            if result.get("pending_patch"):
+                state.metadata.update(
+                    pending_patch=deepcopy(result["pending_patch"]), pending_status=result["status"],
+                    pending_verification=deepcopy(result.get("verification", {})),
+                    pending_run_id=result["run_id"],
                 )
-                break
+            self._persist_run(state, result)
+            return result
 
-            # ── REFINE ──
-            current_plan = self._refine_plan(current_plan, reflection)
-            state.record_trace("计划修正", {
-                "round": refinement_round + 1,
-                "issues": reflection.issues_found,
-                "refinement_plan": reflection.refinement_plan,
-            })
-            refinement_round += 1
+    def _unavailable(self, engine: str = "multiagent") -> dict[str, Any]:
+        return {
+            "planner_type": "engineering", "skill": "MultiAgentEngineering" if engine == "multiagent" else "AutonomousEngineering",
+            "engine": engine, "status": "blocked",
+            "answer": "自主执行需要配置可用的大模型，并关闭 TOOL_ONLY。当前未执行修改。"
+                      "可使用 legacy 模式体验原有规则流程；该模式不代表自主工程能力。",
+            "files_used": [], "evidence": [], "related_records": [], "agent_trace": [],
+            "pending_patch": None, "perr_rounds": 0, "metrics": {}, "verification": {},
+        }
 
-        # ── FINALIZE ──
-        # Re-execute with the latest plan to get the final skill_result
-        state.record_trace("PERR完成", {
-            "total_rounds": refinement_round + 1,
-            "reflections": all_reflections,
-        })
-
-        return self._finalize_response(question, current_plan, skill_result, state)
-
-    # ── Single-pass pipeline (simple tasks) ──────────────────────
-
-    def _run_single_pass(
-        self, question: str, plan: dict[str, Any], state: SessionState
-    ) -> dict[str, Any]:
-        """Single-pass pipeline for simple understanding/memory tasks."""
-        skill_result = self._execute_skill(question, plan, state)
-        state.record_trace("技能选择", {
-            "skill": skill_result.get("skill"),
-            "task_type": plan["task_type"],
-        })
-        state.record_trace("工具调用", {
-            "tools": skill_result.get("tools_used", []),
-            "files_used": skill_result.get("files_used", []),
-        })
-        state.record_trace("观察结果", skill_result.get("trace_observation", {}))
-
-        return self._finalize_response(question, plan, skill_result, state)
-
-    # ── Shared helpers ───────────────────────────────────────────
-
-    def _execute_skill(
-        self, question: str, plan: dict[str, Any], state: SessionState
-    ) -> dict[str, Any]:
-        """Execute the skill for the given plan. Returns skill_result dict."""
+    def _run_legacy(self, question: str, plan: dict[str, Any], state: SessionState) -> dict[str, Any]:
+        state.record_trace("规划", plan)
         skill_result = self.skill_router.dispatch(question, plan, state)
-
-        # Handle pending patch
-        if skill_result.get("pending_patch"):
-            state.metadata["pending_patch"] = skill_result["pending_patch"]
-            state.record_trace("Patch生成", {
-                "file": skill_result["pending_patch"].get("file"),
-                "summary": skill_result["pending_patch"].get("summary"),
-                "dry_run": True,
-            })
-
-        # Track files in hot memory
-        for file_path in skill_result.get("files_used", []):
-            state.hot_memory.add_file(file_path)
-
-        return skill_result
-
-    def _verify_execution(
-        self, skill_result: dict[str, Any], state: SessionState
-    ) -> dict[str, Any] | None:
-        """Run verification on execution results.
-
-        For code tasks, runs syntax check + tests.
-        For other tasks, returns None (no verification needed).
-        """
-        task_type = skill_result.get("planner_type", "")
-        if task_type not in {"code_edit", "code_fix"}:
-            return None
-
-        patch = skill_result.get("pending_patch")
-        if not patch:
-            return {"success": False, "message": "未生成 patch，无法验证。"}
-
-        manager = PatchManager(state.project_path)
-        # Verify uses compileall + AST fallback + optional pytest
-        return manager.verify()
-
-    def _refine_plan(
-        self, plan: dict[str, Any], reflection: "ReflectionResult"
-    ) -> dict[str, Any]:
-        """Refine the plan based on reflection feedback.
-
-        This is the REFINE phase — we update the plan to address the
-        issues found during reflection, without starting from scratch.
-        """
-        refined = dict(plan)  # shallow copy
-        refined["planner"] = "refine"
-
-        # Carry forward the refinement notes
-        if reflection.refinement_plan:
-            refined["sub_tasks"] = reflection.refinement_plan
-
-        # Lower confidence — we're in a retry
-        refined["confidence"] = reflection.confidence
-        refined["reason"] = (
-            f"{plan.get('reason', '')} [修正轮次: {reflection.issues_found}]"
-        )
-
-        return refined
-
-    def _finalize_response(
-        self,
-        question: str,
-        plan: dict[str, Any],
-        skill_result: dict[str, Any],
-        state: SessionState,
-    ) -> dict[str, Any]:
-        """Compress context, generate final answer, build response."""
-        # ── Context compression ──
-        context_manager = ContextManager(state.hot_memory, state.cold_memory)
-        compressed = context_manager.compress(
-            plan["task_type"], skill_result, question
-        )
+        state.record_trace("技能选择", {"skill": skill_result.get("skill"), "engine": "legacy"})
+        state.record_trace("工具调用", {"tools": skill_result.get("tools_used", [])})
+        state.record_trace("观察结果", skill_result.get("trace_observation", {}))
+        compressed = ContextManager(state.hot_memory, state.cold_memory).compress(plan["task_type"], skill_result, question)
         state.record_trace("上下文压缩", compressed["trace"])
-
-        # ── Generate answer ──
-        final_answer = self.answer_agent.answer(
-            question,
-            {"plan": plan, "compressed_context": compressed["context"]},
-            skill_result,
-        )
-        state.record_trace("最终回答", {
-            "files_used": final_answer["files_used"],
-            "skill": skill_result.get("skill"),
-        })
-
-        # ── Build response ──
+        answer = self.answer_agent.answer(question, {"plan": plan, "compressed_context": compressed["context"]}, skill_result)
+        run_id = uuid.uuid4().hex
+        patch = skill_result.get("pending_patch")
+        verification = {}
+        if patch:
+            from .workspace import Workspace
+            import ast
+            with Workspace(state.project_path, run_id=run_id) as workspace:
+                target = (workspace.root / patch["file"]).resolve()
+                if not target.is_relative_to(workspace.root):
+                    raise ValueError("Legacy patch path outside workspace")
+                if target.read_text(encoding="utf-8") != patch["old_code"]:
+                    raise ValueError("Legacy patch was generated from stale content")
+                ast.parse(patch["new_code"], filename=patch["file"])
+                with target.open("w", encoding="utf-8", newline="") as handle:
+                    handle.write(patch["new_code"])
+                patch = workspace.export_patch(patch.get("summary", ""))
+                verification = {"success": True, "scope": "syntax_only", "behavior_verified": False,
+                                "candidate_revision": workspace.revision()}
+            answer["answer"] += "\n\n运行时状态：needs_review；仅通过候选 Python 语法检查，未验证行为。"
         return {
-            "planner_type": plan.get("task_type", ""),
-            "skill": skill_result.get("skill", ""),
-            "answer": final_answer["answer"],
-            "related_records": final_answer.get("related_records", []),
-            "files_used": final_answer["files_used"],
-            "evidence": final_answer["evidence"],
-            "agent_trace": state.agent_trace,
-            "pending_patch": skill_result.get("pending_patch"),
-            # PERR-specific metadata
-            "perr_rounds": len(
-                [t for t in state.agent_trace if t["step"] == "反思"]
-            ),
+            **answer, "planner_type": plan["task_type"], "skill": skill_result.get("skill", ""),
+            "engine": "legacy", "status": "needs_review", "run_id": run_id,
+            "plan": plan, "verification": verification, "metrics": {},
+            "agent_trace": state.agent_trace, "pending_patch": patch, "perr_rounds": 0,
         }
 
-    # ── Patch application (human-in-the-loop) ────────────────────
-
-    def apply_pending_patch(self, session_id: str) -> dict[str, Any]:
-        """Apply a pending patch with safety checks and verification."""
-        if session_id not in self.sessions:
-            raise KeyError(f"会话不存在：{session_id}")
-        state = self.sessions[session_id]
-        patch = state.metadata.get("pending_patch")
-        if not patch:
-            return {"applied": False, "message": "没有待应用 patch。"}
-
-        manager = PatchManager(state.project_path)
-        apply_result = manager.apply_patch(patch)
-        verify_result = manager.verify()
-        state.metadata.pop("pending_patch", None)
-        state.record_trace("执行验证", verify_result)
-
-        # Write to cold memory for future recall
-        self._record_patch_to_memory(state, patch, apply_result, verify_result)
-
-        return {
-            "applied": True,
-            "apply": apply_result,
-            "verification": verify_result,
-        }
-
-    def _record_patch_to_memory(
-        self,
-        state: SessionState,
-        patch: dict[str, Any],
-        apply_result: dict[str, Any],
-        verify_result: dict[str, Any],
-    ) -> None:
-        """Record the applied patch in cold memory for future recall."""
-        try:
-            import json
-            from datetime import datetime
-
-            record = {
-                "timestamp": datetime.now().isoformat(),
-                "kind": "patch",
-                "file": patch.get("file", ""),
-                "summary": patch.get("summary", ""),
-                "apply_success": apply_result.get("success", False),
-                "verify_success": verify_result.get("success", False),
+    def apply_pending_patch(self, session_id: str, patch_id: str | None = None) -> dict[str, Any]:
+        with self._session_guard(session_id):
+            state = self.sessions[session_id]
+            patch = state.metadata.get("pending_patch")
+            if not patch:
+                return {"applied": False, "message": "没有待应用补丁。"}
+            if not patch_id or patch_id != patch["patch_id"]:
+                raise ValueError("必须提供当前预览的 patch_id；补丁不存在或已经变化。")
+            if state.metadata.get("pending_status") not in {"completed", "needs_review"}:
+                raise ValueError("任务未形成可交付结果；请先丢弃补丁并处理失败原因。")
+            from .workspace import Workspace
+            applied = Workspace.apply(state.project_path, patch)
+            result = {
+                "applied": True, "apply": applied, "status": "applied",
+                "verification": state.metadata.get("pending_verification", {}),
+                "run_id": state.metadata.get("pending_run_id"), "patch_id": patch_id,
             }
+            self._clear_pending(state)
+            try:
+                self._record_patch_to_memory(state, patch, result)
+                index = build_project_index(state.project_path)
+                state.code_index = CodeIndex(root=state.project_path, files=index["files"])
+                state.cold_memory.ast_cache.clear()
+                state.cold_memory.skeleton_cache.clear()
+                state.cold_memory.file_summaries.clear()
+                state.cold_memory.relationships.clear()
+            except Exception as exc:
+                result["warning"] = f"补丁已应用，但索引或历史更新失败：{type(exc).__name__}"
+            self._persist_run(state, result, suffix="apply")
+            return result
 
-            memory_path = Path(state.project_path) / ".minidevagent" / "memory_records.json"
-            records = []
-            if memory_path.exists():
-                records = json.loads(memory_path.read_text(encoding="utf-8"))
-                if not isinstance(records, list):
-                    records = []
-            records.append(record)
-            memory_path.write_text(
-                json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+    def discard_pending_patch(self, session_id: str, patch_id: str) -> dict[str, Any]:
+        with self._session_guard(session_id):
+            state = self.sessions[session_id]
+            patch = state.metadata.get("pending_patch")
+            if not patch or patch.get("patch_id") != patch_id:
+                raise ValueError("patch_id does not match the current pending patch")
+            run_id = state.metadata.get("pending_run_id")
+            self._clear_pending(state)
+            result = {"discarded": True, "patch_id": patch_id, "run_id": run_id}
+            self._persist_run(state, result, suffix="discard")
+            return result
+
+    @staticmethod
+    def _clear_pending(state: SessionState) -> None:
+        for key in ("pending_patch", "pending_status", "pending_verification", "pending_run_id"):
+            state.metadata.pop(key, None)
+
+    def _persist_run(self, state: SessionState, result: dict[str, Any], suffix: str = "run") -> None:
+        from .workspace import _safe_target
+        try:
+            run_id = result.get("run_id", "")
+            if not isinstance(run_id, str) or not run_id or not all(c in "0123456789abcdef-" for c in run_id):
+                raise ValueError("invalid run_id")
+            directory = _safe_target(Path(state.project_path), ".minidevagent/runs", internal=True)
+            directory.mkdir(parents=True, exist_ok=True)
+            target = directory / f"{run_id}.{suffix}.json"
+            if target.is_symlink() or target.exists():
+                raise ValueError("audit target already exists")
+            with target.open("x", encoding="utf-8") as handle:
+                json.dump(result, handle, ensure_ascii=False, indent=2, default=str)
+            result["audit_path"] = str(target)
         except Exception as exc:
-            self.logger.debug("Failed to record patch to cold memory: %s", exc)
+            result["audit_warning"] = f"执行记录未持久化：{type(exc).__name__}"
+
+    def _record_patch_to_memory(self, state: SessionState, patch: dict[str, Any], result: dict[str, Any]) -> None:
+        from .workspace import _safe_target
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(), "kind": "patch",
+            "text": patch.get("summary", ""), "summary": patch.get("summary", ""),
+            "files": [c["file"] for c in patch["changes"]], "patch_id": patch["patch_id"],
+            "apply_success": True, "verification": result.get("verification", {}),
+        }
+        path = _safe_target(Path(state.project_path), ".minidevagent/memory_records.json", internal=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        if not isinstance(records, list):
+            raise ValueError("memory_records must be a list")
+        records.append(record)
+        path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+        state.cold_memory.records.append(record)
+        from ..memory.chunk_builder import build_episodic_chunks
+        state.cold_memory.chunks = build_episodic_chunks(state.cold_memory.records)

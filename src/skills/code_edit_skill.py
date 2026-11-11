@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import re
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
 from ..llm_client import LLMClient
@@ -42,11 +44,13 @@ class CodeEditSkill(BaseSkill):
 
     name = "CodeEditSkill"
 
-    def __init__(self) -> None:
-        self.llm = LLMClient()
+    def __init__(self, *, allow_model: bool = True) -> None:
+        self.llm = LLMClient() if allow_model else None
 
     def run(self, question: str, context: dict[str, Any], runtime_state: Any) -> dict[str, Any]:
         self.bind(runtime_state)
+        if "proposed_content" in context:
+            return self._proposed_edit(context)
         mcp = create_mcp_client(self.project_path)
 
         # 1. Identify target symbol and file
@@ -129,6 +133,43 @@ class CodeEditSkill(BaseSkill):
             pending_patch=patch,
         )
 
+    def _proposed_edit(self, context: dict[str, Any]) -> dict[str, Any]:
+        """Turn the owning agent's candidate into a deterministic dry-run patch.
+
+        The multi-agent runtime already owns the model loop and budgets. This
+        path must not start another model request or infer a different file.
+        Applying the patch remains the caller's guarded responsibility.
+        """
+        candidates = context.get("candidate_files_hint")
+        content = context["proposed_content"]
+        summary = context.get("summary")
+        if not isinstance(candidates, list) or len(candidates) != 1 or not isinstance(candidates[0], str):
+            raise ValueError("Proposed edits require exactly one explicit candidate file")
+        if not isinstance(content, str) or not isinstance(summary, str) or not summary.strip():
+            raise ValueError("Proposed edits require string content and a nonempty summary")
+        file_path = candidates[0].replace("\\", "/")
+        relative = PurePosixPath(file_path)
+        windows = PureWindowsPath(file_path)
+        if windows.drive or windows.root or relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("Proposed edit target must be relative to the candidate workspace")
+        old_content = self.read(file_path)
+        if relative.suffix == ".py":
+            ast.parse(content, filename=file_path)
+        if old_content == content:
+            return self.ok("候选内容与当前文件相同，未生成修改。", [file_path], [],
+                           "No candidate changes", observations={"modified": False},
+                           tools_used=["read_file"])
+        patch = PatchGenerator().generate(file_path, old_content, content, summary)
+        return self.ok(
+            "已生成候选补丁；仅完成语法检查，仍需行为验证。", [file_path],
+            [f"{file_path}: generated candidate patch; behavioral verification pending"],
+            summary, pending_patch=patch,
+            observations={"target_file": file_path, "patch_generated": True,
+                          "syntax_checked": relative.suffix == ".py", "behavioral_verified": False},
+            tools_used=["read_file", "ast.parse", "patch_generator.generate"]
+            if relative.suffix == ".py" else ["read_file", "patch_generator.generate"],
+        )
+
     # ── target identification ────────────────────────────────────
 
     def _target_symbol(self, question: str, context: dict[str, Any]) -> str:
@@ -158,7 +199,7 @@ class CodeEditSkill(BaseSkill):
     ) -> tuple[str, str, list[str]]:
         """Generate edit. LLM primary, rule fallback."""
         # Try LLM first
-        if self.llm.enabled:
+        if self.llm is not None and self.llm.enabled:
             llm_result = self._llm_edit(question, file_path, content, target)
             if llm_result[0]:
                 return llm_result
@@ -203,7 +244,7 @@ class CodeEditSkill(BaseSkill):
     ) -> tuple[str, str, list[str]]:
         """Rule-based fallback for known edit patterns."""
         # login() — add empty validation
-        if symbol == "login" and ("密码" in question or "用户名" in question or "校验" in question or "validate" in question.lower()):
+        if symbol == "login" and ("密码" in question or "用户名" in question or "校验" in question or "validate" in question.lower() or "empty password" in question.lower()):
             old = (
                 "    def login(self, username: str, password: str) -> bool:\n"
                 "        user = self.user_store.get(username)\n"
