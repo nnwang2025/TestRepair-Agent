@@ -421,6 +421,9 @@ class DiagnosisGateTests(GateTestBase):
             denied = tools.execute("write_file", {"path": "linked.py", "content": FIXED_CALC})
             self.assertFalse(denied["ok"])
             self.assertEqual((tools.root / "calculator.py").read_text(), BUGGY_CALC)
+            # The workspace fail-closes while any candidate link exists. Remove
+            # the test link before exercising the separate skill write gate.
+            link.unlink(missing_ok=True)
 
         bridge = SkillBridge(tools)
         before = (tools.root / "other.py").read_text()
