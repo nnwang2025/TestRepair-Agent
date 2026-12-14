@@ -37,6 +37,9 @@ htmlcov/
 # Agent runtime data (mounted as volume)
 .minidevagent/
 
+# Local acceptance / setup workspaces may contain held-out tests and checkouts
+.tmp_*/
+
 # Scripts (smoke tests, not needed in container)
 scripts/
 

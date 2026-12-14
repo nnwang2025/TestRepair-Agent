@@ -39,5 +39,9 @@ evals/testrepair/validation-results.json
 docs/testrepair_round*.md
 # Historical E2E screenshot contains a local checkout path; keep it locally.
 docs/assets/round9-ui-e2e.png
+# Local real-world acceptance workspace and setup logs.  These contain upstream
+# checkouts, held-out acceptance tests and machine-specific paths; never publish.
+.tmp_realworld/
+.tmp_setup/
 # Local source snapshot, not part of the repository
 TestRepairAgent_Source.zip

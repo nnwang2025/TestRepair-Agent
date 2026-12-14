@@ -109,7 +109,7 @@ python scripts/evaluate_testrepair_round5.py evals/testrepair/tasks.v2.json --ex
 
 `baseline_single` 只允许 1 个 Attempt，`feedback_iterative` 允许 3 个；基线可见测试、隐藏验收、回归通过、Attempt、模型/工具调用、token、耗时和终止原因都写入结果 JSON。隐藏验收在 Agent 结束后才注入，结果不得只挑成功任务。
 
-2026-11-02 已用 DeepSeek `deepseek-flash` 完成一次完整 A/B（20 行，配置 50 模型步 / 12 Worker 步 / 600 秒）：A 为 10/10，B 为 9/10；B 的唯一失败是 `budget_exhausted` 的交付编排失败，原因与逐任务数据见 `eval-results/round9-v2-ab.json` 和最终报告 6.2/7.3 节。两个臂的实际 Attempt 数都是 1，因此这次运行没有验证跨 Attempt 回滚能力。
+2026-11-02 已用 DeepSeek `deepseek-flash` 完成一次完整 A/B（20 行，配置 50 模型步 / 12 Worker 步 / 600 秒）：A 为 10/10，B 为 9/10，两臂合计 **19/20 次严格交付成功**；B 的唯一失败是 `budget_exhausted` 的交付编排失败，按失败计入，不按候选补丁内容补分。原因与逐任务数据见 `eval-results/round9-v2-ab.json` 和最终报告 6.2/7.3 节。两个臂的实际 Attempt 数都是 1，因此这次运行没有验证跨 Attempt 回滚能力。
 
 `evals/round9_multistage/` 是独立的真实反馈探针，不属于 v2 计分：它用来观察模型是否会在首次候选破坏回归测试后，依据结构化反馈回滚或重新修复。它不提供脚本化模型、修复步骤或强制成功。2026-11-02 的真实执行中，`deepseek-flash` 在首次 Attempt 就参数化了共享原语并通过 4/4 可见测试和 6/6 隐藏验收；`修复尝试回滚` 为 0，没有第二 Attempt。因此该次执行**没有**验证真实模型跨 Attempt 能力，结果保存在 `eval-results/round9-multistage-real.json`。
 

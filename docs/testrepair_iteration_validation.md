@@ -4,6 +4,8 @@
 环境：Windows 11 Pro 10.0.26200，CPython 3.12.7，pytest 8.4.2，无 Docker  
 模型：`deepseek-flash`（真实 OpenAI 兼容接口，非 `ScriptedModel`）
 
+> **历史记录说明（2026-12-14）：** 本文是 v0.6.0 之前的实验记录。当时全量回归为 288 passed / 2 skipped，Docker 容器后端未实测；v0.6.0 当前为 **309 passed / 1 skipped**，Docker 测试执行容器已验证。**跨 Attempt 真实模型能力仍未验证**，本文结论不变。当前发布边界见 [最终报告 §12](testrepair_final_report.md#12-v060-封版验证与发布边界2026-12-14)。
+
 ## 1. 结论
 
 **跨 Attempt 能力未得到真实模型成功案例验证。**
@@ -215,7 +217,7 @@ python -m pytest -q
 288 passed, 2 skipped in 110.82s
 ```
 
-2 项 skip 是既有的 Docker 不可用和 Windows 符号链接权限限制，不是本次改动引入。
+当时 2 项 skip 是既有的 Docker 不可用和 Windows 符号链接权限限制，不是本次改动引入；v0.6.0 的状态见文首说明。
 
 ## 7. 验证过程中修复的真实缺陷
 

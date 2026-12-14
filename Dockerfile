@@ -27,6 +27,7 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 COPY src/ ./src/
 COPY config/ ./config/
 COPY demo_project/ ./demo_project/
+COPY LICENSE THIRD_PARTY_NOTICES.md ./
 
 RUN chown -R agent:agent /app
 USER agent

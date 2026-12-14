@@ -4,6 +4,8 @@
 
 TestRepair Agent（内部包名 `MiniDevAgent`）接收一个修复目标或失败测试，在候选工作副本中复现问题、定位代码、生成补丁、运行目标与回归测试，再由独立的 Reviewer 检查当前候选版本。运行结束后不会自动修改原项目：补丁先进入人工审批，只有明确批准并再次确认应用，才会经过源文件指纹和 revision 校验写入项目。
 
+当前版本：**v0.6.0**（2026-12-14）。本版冻结核心功能，只做一致性、发布材料与离线验证整理。
+
 > **定位边界**：这是一个面向本地可信仓库的工程执行系统，不是通用软件工程平台，也不是操作系统级安全沙箱。评测样本为 10 个小型 Python 修复夹具；结果不能外推到任意上游 issue、大型仓库或生产环境。
 
 ## 目录
@@ -44,11 +46,11 @@ TestRepair Agent（内部包名 `MiniDevAgent`）接收一个修复目标或失�
 |---|---|
 | 语言与运行时 | Python 3.12、`unittest` / `pytest` 子进程 |
 | Agent Runtime | 本项目实现的 Supervisor 编排、角色工具循环、证据账本、共享预算 |
-| 模型接入 | OpenAI 兼容 Chat Completions API，支持多轮 tool calling；真实评测使用 DeepSeek `deepseek-flash` |
+| 模型接入 | OpenAI 兼容 Chat Completions API，支持多轮 tool calling；固定 v2 A/B 使用 DeepSeek `deepseek-flash`，Click 真实仓库专项验收使用 `deepseek-chat` |
 | Web 服务 | FastAPI、Pydantic v2、Uvicorn |
 | 持久化 | SQLAlchemy 2.x、SQLite（WAL、外键、`busy_timeout`） |
 | 前端 | 无构建步骤的原生 HTML / CSS / JavaScript；SSE |
-| 可选组件 | Redis 会话记忆；Dockerfile / Compose（本轮未完成容器实测） |
+| 可选组件 | Redis 会话记忆；Docker 测试执行容器（已实测）；Dockerfile 镜像构建与容器 `/health` 已实测；Compose 仅做配置校验 |
 
 多 Agent 编排由本项目运行时实现，不依赖 LangGraph、CrewAI 或其他 Agent 框架。
 
@@ -240,6 +242,8 @@ python src/main.py demo_project --serve --port 8000
 | `baseline_single` | `max_attempts=1` | **10 / 10** | 213.6 s | 5,451,148 | 545,115 |
 | `feedback_iterative` | `max_attempts=3` | **9 / 10** | 218.3 s | 5,706,909 | 570,691 |
 
+两臂合计 **19 / 20 次严格交付成功**：A 臂 10/10，B 臂 9/10。这里的“严格交付成功”指运行以可交付终态结束（`completed` / `needs_review`）、可见目标与回归测试通过、独立隐藏验收通过，并形成待人工审批的候选；不按候选补丁内容人工补分。B 的唯一失败是 `tr-01-clamp-boundary` 在 finish gate 前耗尽共享模型调用预算，按失败计入。
+
 固定预算：`AGENT_MAX_STEPS=50`、`AGENT_WORKER_MAX_STEPS=12`、`AGENT_MAX_SECONDS=600`、`max_test_runs=8`、RepairContract 时间 300 秒。
 
 A 臂平均 34.3 次模型调用、47.0 次工具调用；B 臂平均 36.0 次模型调用、49.8 次工具调用。两臂合计 **11,158,057 tokens**（20 次任务运行）。
@@ -258,8 +262,10 @@ B 的唯一失败是 `tr-01-clamp-boundary`：任务在 finish gate 前耗尽共
 
 | 项目 | 当前状态 |
 |---|---|
+| 固定 v2 评测集 | 两臂合计 **19 / 20 次严格交付成功**（A 10/10，B 9/10）；单次 A/B、无重复种子或置信区间，不能外推为通用成功率 |
 | 跨 Attempt 真实模型自主回滚 | **未验证**。A/B 和 2026-11-03 的三次专项实验都在首次 Attempt 通过，没有第二 Attempt 或回滚 |
-| Docker 容器实测 | **未完成**。Dockerfile / Compose 配置保留；本轮环境没有可用的 Docker daemon，`container` 测试后端未在真实容器中验证 |
+| Click 真实仓库完整交付 | **未成功**。第四次复验候选补丁目标 2/2、隐藏验收 4/4，但全量回归 4 个 `test_info_dict` 失败；第五次严格预算验收在编辑前 `blocked`，无补丁、无 Reviewer、无审批。详见 [Click 验证记录](docs/testrepair_realworld_validation.md) |
+| Docker 测试执行容器 | **已实测（2026-12-14）**。独立 Linux 容器、非 root、禁网、只读根、资源限制、超时与 fail-closed；Dockerfile 镜像构建、容器 `/health` 和 `/ui/` 也已验证。Compose 只做了 `config` 校验，未做完整编排运行 |
 | 测试执行隔离 | 默认 `local-trusted`，测试以当前用户权限运行，不是安全沙箱；不可信代码需要外部 VM / 容器 |
 | 服务部署 | 单 Worker、单进程会话；接口无身份认证；仅适合本机可信环境 |
 | Benchmark 外推 | 10 个小型修复夹具，全部为缺陷修复；不能代表功能开发、大型重构或真实上游 issue 成功率 |
@@ -277,6 +283,8 @@ python scripts/smoke_test.py
 python scripts/maintenance_smoke_test.py
 python scripts/validate_public_benchmark.py
 ```
+
+v0.6.0 封版时的本机结果：**309 passed / 1 skipped**（skip 为 Windows 符号链接权限；Docker 容器集成用例通过）。
 
 `pytest.ini` 将默认收集范围固定为 `tests/`，避免裸 `pytest` 误收集 `evals/` 下的独立夹具和验收文件。
 
@@ -337,6 +345,8 @@ docs/             评测报告、验证记录与展示截图
 
 - [最终交付报告](docs/testrepair_final_report.md)：完整架构、真实模型评测、预算、失败分析和发布边界。
 - [跨 Attempt 验证记录](docs/testrepair_iteration_validation.md)：三次专项实验为什么没有验证回滚能力。
+- [Click 真实仓库验证记录](docs/testrepair_realworld_validation.md)：issue #2819 的容器隔离、真实模型运行、补丁与未完成交付边界。
+- [第三方许可证说明](THIRD_PARTY_NOTICES.md)：直接依赖、宽松许可证清单与 Docker 再分发注意事项。
 - [源码学习路线](LEARNING_GUIDE.md)：按一次任务追踪工具循环、多 Agent 协作、Skill、证据和独立验收。
 - [评测说明](evals/README.md)：任务格式、指标、正确解读方式和 Round-9 入口。
 - [TestRepair Benchmark](evals/testrepair/README.md)：fixture 结构、隔离边界和 evaluator-only 材料说明。
@@ -344,4 +354,6 @@ docs/             评测报告、验证记录与展示截图
 
 ## License
 
-本仓库当前未包含 `LICENSE` 文件。开源许可证由作者在正式发布前确认；在此之前不授予额外的使用、修改或分发许可。
+本仓库采用 [MIT License](LICENSE)，Copyright (c) 2026 nnwang2025。
+
+第三方依赖保留各自许可证；直接依赖清单、再分发注意事项和仓库内代码来源说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

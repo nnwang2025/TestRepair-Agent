@@ -1,9 +1,9 @@
-# TestRepair Agent 第九轮最终报告：系统集成、评测与交付
+# TestRepair Agent 最终报告：Round 9 系统集成、评测与 v0.6.0 封版
 
-日期：2026-11-02  
+日期：2026-11-02（Round 9）；2026-12-14（v0.6.0 封版更新）
 环境：Windows 11 Pro 10.0.26200、CPython 3.12.7、pytest 8.4.2、Node 24.16.0、Chrome 156.0.8078.79 headless  
 真实模型：DeepSeek OpenAI 兼容端点，`deepseek-flash`  
-容器状态：本机没有 Docker 命令，容器后端**未实测**
+容器状态：Round 9 时本机没有 Docker 命令，容器后端未实测；v0.6.0 封版前已补做容器后端与 Dockerfile 镜像验证，见 §12
 
 本报告只记录本轮实际执行过的测试、真实模型运行和独立验收结果。没有用脚本化模型、硬编码修复步骤或预先指定的成功状态代替真实执行，也没有把参数级容器测试说成操作系统隔离验证。
 
@@ -193,7 +193,7 @@ RepairContract 要求：
 - 项目选择不是文件浏览器，只列受控根的一层非隐藏项目。
 - UI 不提供任意宿主文件读取，不显示模型凭据。
 - 可信勾选是使用者确认，不是新的隔离机制。
-- 本机 Docker 不可用，UI 仍默认 `local-trusted`，不能把可信勾选当成容器隔离。
+- Round 9 时本机 Docker 不可用，UI 默认 `local-trusted`；v0.6.0 已补做容器后端验证，但 UI 的默认后端仍是 `local-trusted`，不能把可信勾选当成容器隔离。
 
 ### 4.5 失败、取消、超时、刷新与重启的验证边界
 
@@ -225,16 +225,16 @@ RepairContract 要求：
 | 凭据不进入 SQLite/Trace | 脱敏测试 + 本轮精确密钥扫描 | 通过 |
 | SSE 只读 | 生成器/API 测试 | 通过 |
 | UI XSS 文本化 | 测试 + 静态脚本检查 | 通过 |
-| 容器命令参数（无网络、非 root、cap drop、只读、CPU/内存/PID/时间限制） | 构造命令测试 | 参数通过，**非隔离实测** |
+| 容器命令参数（无网络、非 root、cap drop、只读、CPU/内存/PID/时间限制） | 构造命令测试；v0.6.0 真实容器复验 | 参数与真实容器隔离均通过（见 §12） |
 | 容器缺失时 fail-closed | 单元测试 | 通过 |
-| 真实容器隔离、挂载权限、资源上限 | 本机无 Docker | **未验证** |
+| 真实容器隔离、挂载权限、资源上限 | v0.6.0 独立容器 | **已验证（测试执行容器）**；不覆盖服务部署或生产级沙箱 |
 
 ### 5.2 明确限制
 
 - `local-trusted` 测试代码以当前 Windows 用户权限运行，没有网络命名空间、seccomp、cgroup 或虚拟机隔离。
 - 不能安全运行陌生不可信仓库；本项目只允许受控、可信项目。
-- 容器后端已经实现参数化命令与失败关闭逻辑，但本机没有 Docker daemon 和镜像，因此**没有完成真实容器集成验证**。
-- 不宣称生产级安全沙箱，不宣称 OS 级隔离，不宣称容器中的 UI/Worker 已跑通。
+- Round 9 时容器后端只有参数化命令与失败关闭逻辑；v0.6.0 已用独立 Docker 容器完成真实测试执行验证（`--network none`、非 root、只读根、资源限制、超时等），但仍不宣称生产级安全沙箱。
+- 不宣称生产级安全沙箱，也不宣称 OS 级隔离；本轮只验证了测试执行容器以及服务容器的健康启动，没有在容器内执行完整修复任务。
 - Windows 上父进程提前退出后的部分后台子进程不保证全部清理。
 - 单机单 Worker，没有分布式事务、会话共享或高可用。
 - 应用多文件补丁不是文件系统级全局事务；强杀/断电可能需要按备份人工恢复。
@@ -292,6 +292,8 @@ RepairContract 要求：
 | Attempt 通过但未交付 | 0 | 1 | 6 | 7 |
 | 回滚次数 | 0 | 0 | 0 | 0 |
 | 终止原因 | 10× finish 门禁接受 | 9× finish 门禁接受；1× 模型调用预算耗尽 | 6×/7× 预算耗尽等 | 7× 预算耗尽等 |
+
+两臂合计严格交付成功 **19 / 20**（A 10/10，B 9/10）。严格交付成功指运行以可交付终态结束、可见目标与回归测试通过、独立隐藏验收通过并形成待人工审批候选；B 的 `tr-01-clamp-boundary` 预算耗尽失败按失败计入，不按候选补丁内容补分。
 
 ### 6.3 如何解读
 
@@ -469,7 +471,7 @@ python scripts/evaluate_testrepair_round5.py evals/testrepair/tasks.v2.json --ex
 
 - 只对可信本地项目演示。
 - 不把 `local-trusted` 当成沙箱。
-- 没有 Docker 时不演示容器隔离，并在结论中标记未验证。
+- 容器不可用时不演示容器隔离，并在结论中标记未验证；v0.6.0 已验证测试执行容器，但不要把该验证外推为服务部署或任意不可信代码的隔离保证。
 - 演示者必须手动点击批准和应用；UI 不会自动批准。
 
 ## 9. 已实现、未验证与风险
@@ -483,11 +485,13 @@ python scripts/evaluate_testrepair_round5.py evals/testrepair/tasks.v2.json --ex
 - 任务级恢复与失败关闭。
 - 凭据脱敏、路径限制、测试文件保护、补丁内容不接受客户端上传。
 - 真实浏览器端到端案例和独立隐藏验收。
+- v0.6.0：Docker 测试执行容器、Dockerfile 镜像构建与容器 `/health` 验证通过。
 
 ### 9.2 需要继续修复或验证
 
-- 容器真实集成：本机无 Docker，未验证无网络、只读根、挂载白名单、非 root、CPU/内存/PID 和时间限制的实际效果。
+- 容器验证边界：v0.6.0 已实测测试执行容器（禁网、非 root、只读根、资源限制、超时、fail-closed），但未做 Compose 完整编排运行；容器验证不等同生产级安全沙箱。
 - 真实模型跨 Attempt 自主回滚：浏览器案例、独立多阶段探针和 2026-11-03 的 3 次专项实验都是首次 Attempt 通过；全量 A/B 的 20 次执行也全部只产生 1 个 Attempt，`修复尝试回滚` 计数为 0。跨 Attempt 路径目前只有确定性运行时测试覆盖，尚未由真实模型验证。三次专项实验均为首次成功，达到预定上限后停止；详见 [testrepair_iteration_validation.md](testrepair_iteration_validation.md)。
+- 真实上游仓库完整交付：Click #2819 第四次候选补丁目标/隐藏验收通过但全量回归失败，第五次严格预算验收无补丁、无 Reviewer/审批；未完成端到端交付。详见 [Click 验证记录](testrepair_realworld_validation.md)。
 - Reviewer 仍有重复报告/调用效率问题（Round 5.1 已记录），可能消耗预算，尚未完全消除。
 - 单 Worker、单用户、无认证，不能直接公网部署。
 - 任务恢复是任务级重试，不是模型上下文/工具状态的精确续跑。
@@ -497,7 +501,8 @@ python scripts/evaluate_testrepair_round5.py evals/testrepair/tasks.v2.json --ex
 ### 9.3 不得对外宣称
 
 - 不得宣称已经实现经过验证的生产级安全沙箱。
-- 不得宣称容器隔离已经实测通过。
+- 不得把测试执行容器的实测外推为 Compose 服务编排或任意不可信代码隔离已经验证。
+- 不得宣称 Click 真实仓库修复已端到端完成：最终验收无补丁、无 Reviewer/审批；第四次候选补丁的全量回归失败。
 - 不得宣称所有真实模型任务都能首次修复。
 - 不得把脚本化模型、硬编码修复或强制成功计入真实自主迭代。
 - 不得把 SSE 重放说成 Agent 断点续跑。
@@ -509,11 +514,13 @@ python scripts/evaluate_testrepair_round5.py evals/testrepair/tasks.v2.json --ex
 - 实现了候选工作副本、RepairContract、诊断/测试门禁、checkpoint、Attempt 回滚和失败反馈分类；项目原文件在人工应用前保持不变。
 - 实现了 SQLite 持久化异步任务、单 Worker 原子认领、任务级恢复、只读 SSE 和原生 Web 控制台。
 - 用真实 DeepSeek 模型完成浏览器端到端修复：34 次模型调用、45 次工具调用、509,550 tokens、199.6 秒，最终隐藏验收 5/5 通过（该案例为首次 Attempt 成功）。
-- 在同一 v2 manifest、同一模型和同一预算下完成 20 次真实模型 A/B：单次修复臂 10/10，反馈迭代臂 9/10；未把 B 的唯一预算耗尽失败改写成成功。与 5.1 之前的合并数据相比，A 从 3/10 提升到 10/10，B 从 1/10 提升到 9/10，token 与耗时也下降（比较口径不完全一致，见 6.3）。
+- 在同一 v2 manifest、同一模型和同一预算下完成 20 次真实模型 A/B：单次修复臂 10/10，反馈迭代臂 9/10，两臂合计 **19/20 严格交付成功**；未把 B 的唯一预算耗尽失败改写成成功。与 5.1 之前的合并数据相比，A 从 3/10 提升到 10/10，B 从 1/10 提升到 9/10，token 与耗时也下降（比较口径不完全一致，见 6.3）。
 - 通过真实集成暴露并修复了 RepairContract 序列化重新加载缺陷，并补了回归测试。
-- 在无 Docker 的 Windows 环境中明确区分了“容器命令参数测试”和“真实容器隔离验证”，没有夸大安全边界。
+- 在 Round 9 无 Docker 的 Windows 环境中明确区分了“容器命令参数测试”和“真实容器隔离验证”；v0.6.0 补齐真实容器后端验证，但仍区分测试执行容器与生产级沙箱。
 
-## 11. 最终测试与验证结果
+## 11. Round 9 测试与验证结果（历史）
+
+以下为 Round 9（2026-11-02/03）的历史数字；v0.6.0 封版结果见 §12。
 
 2026-11-02 在 Windows 11 Pro 10.0.26200、CPython 3.12.7、pytest 8.4.2 环境完成最终检查；2026-11-03 补充跨 Attempt 专项验证后重新运行：
 
@@ -541,7 +548,7 @@ SKIPPED tests/test_workspace.py:259
   Symlinks unavailable: [WinError 1314] 客户端没有所需的特权
 ```
 
-Docker skip **不构成容器隔离通过**；本机没有 Docker，容器实际隔离仍未验证。符号链接测试因 Windows 当前账户缺少创建符号链接权限而跳过，不能据此宣称符号链接逃逸已被实测拦截。
+该 Docker skip 是 Round 9 的状态，**不构成容器隔离通过**；v0.6.0 已补做真实容器验证（§12），但该验证只覆盖测试执行容器。符号链接测试因 Windows 当前账户缺少创建符号链接权限而跳过，不能据此宣称符号链接逃逸已被实测拦截。
 
 补充检查：
 
@@ -549,3 +556,52 @@ Docker skip **不构成容器隔离通过**；本机没有 Docker，容器实际
 - 对浏览器 E2E SQLite 的 `tasks/runs/attempts/events/approvals` 全表扫描，以及 `eval-results`/`docs` 文本扫描，未发现 `sk-*`、`DEEPSEEK_API_KEY` 或 Bearer token 模式；`.env` 仍被 `.gitignore` 忽略。
 - 真实多阶段探针报告 SHA256 `b899e7233a154f11e24f2e688bc6f2c761854ec00f0c2ebf2fe3e4883334b5c0`；浏览器 E2E 报告 SHA256 `df5ca1994d35984ed43290207f5a4c66fac2651006db22efe8b5726ec88a9140`。
 - 本轮所有真实模型执行均使用 `deepseek-flash`，未使用 `ScriptedModel` 替代；失败行保留为失败。
+
+## 12. v0.6.0 封版验证与发布边界（2026-12-14）
+
+版本：`src/api/__init__.py`、API `/health`/OpenAPI、Dockerfile 标签均为 **0.6.0**。本版冻结核心功能，不新增模块、不重构架构；本轮封版检查未调用真实 LLM。
+
+### 12.1 当前离线与启动验证
+
+| 检查 | 实际结果 |
+|---|---|
+| 全量离线测试 `python -m pytest tests -q` | **309 passed, 1 skipped in 111.59s** |
+| 编排/契约/执行器定向测试 | **39 passed** |
+| `scripts/smoke_test.py` | `smoke tests passed` |
+| `scripts/maintenance_smoke_test.py` | `maintenance smoke tests passed` |
+| `scripts/validate_public_benchmark.py` | `ok: true`；10 个任务；`model_calls: 0`；`fixture_code_executed: false` |
+| `pip check` | `No broken requirements found.` |
+| Dockerfile 构建 | `testrepair-agent:0.6.0` 构建成功 |
+| 容器启动 `/health` `/ui/` `/docs` | **200 / 200 / 200**；版本 0.6.0 |
+| Compose 配置校验 | `docker compose config` 退出码 0 |
+
+唯一 skip 是 Windows 当前账户缺少创建符号链接权限（`WinError 1314`）；Docker 测试执行集成用例通过。
+
+### 12.2 固定评测集口径
+
+固定 v2 任务集（`evals/testrepair/tasks.v2.json`，10 个任务、两臂）保持 **19 / 20 次严格交付成功**：A 臂 10/10，B 臂 9/10。严格交付成功指可交付终态、可见目标/回归测试通过、独立隐藏验收通过并形成待人工审批候选；B 的 `tr-01-clamp-boundary` 预算耗尽失败按失败计入，不按补丁内容补分。该结果是单次小样本 A/B，不能外推为通用软件工程能力。
+
+### 12.3 Click 真实仓库边界
+
+Click issue #2819 专项验收不改变上述 19/20 口径，也不构成一次成功的真实仓库交付：
+
+- 第四次复验产生了候选补丁：目标 2/2、独立隐藏验收 4/4，但全量回归 **4 failed / 1831 passed**（`test_info_dict`），未进入 Reviewer/审批。
+- 第五次严格预算验收（真实 `deepseek-chat`，55 calls / 900s / 900,000 reported tokens）终态 `blocked`、434.85s、48 次模型调用、**916,768 tokens**；只有目标基线，**无补丁、无 Attempt、无 Reviewer、无审批**。
+- 真实模型跨 Attempt 自主回滚仍未验证；A/B 与三次专项实验都在首次 Attempt 通过。
+- 结论：真实开源仓库修复**未完成端到端验收**，不能以“真实仓库修复已验证”封版；容器隔离与执行器反馈修复是独立成立的。
+
+### 12.4 发布前检查与剩余事项
+
+1. **LICENSE：已加入 MIT License。** Copyright (c) 2026 nnwang2025；第三方依赖与再分发说明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
+2. **本地 `.env` 含真实密钥。** 该文件已被 `.gitignore` 忽略，未进入 tracked 文件或 Git 历史；发布前仍建议轮换该 key，并再次确认 `.env` 未被暂存。
+3. **本地自定义 ref。** `main` 历史未包含 evaluator-only 的 `oracle/`、`acceptance/`、`reference_solutions.py` 或 source zip；但本地 `refs/agents/...`、`refs/codex/...` 指向含这些材料的检查点。发布时只执行 `git push origin main`，不要使用 `git push --mirror` / `--all`；也可在确认不再需要后删除这些本地 ref。
+4. **版本标签。** 当前无 `v0.6.0` tag；应在最终提交后创建并单独推送。
+5. **Compose 完整运行。** 仅验证了 `docker compose config`，未启动 Redis/API/CLI 全编排。
+
+### 12.5 封版建议
+
+- **可以作为工程执行系统 v0.6.0 封版**：离线回归、公开 Benchmark 校验、冒烟、Dockerfile 构建与服务容器健康启动均通过，固定 v2 评测口径明确为 19/20。
+- **不可以宣称“真实 GitHub 仓库修复已验证”**：Click #2819 未完成端到端交付，跨 Attempt 真实模型能力未验证。
+- MIT LICENSE 已加入；在轮换本地 `.env` 密钥、确认只推送 `main` 而不推送自定义 ref、创建 `v0.6.0` tag 后，即可进入正式发布流程。
+
+本轮未 approve/apply 任何真实候选，未 commit/push，未修改 `evals/` 下的评测记录。
