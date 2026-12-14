@@ -266,7 +266,9 @@ class StructuredTestDiagnosticsTests(unittest.TestCase):
         tools = self.tools(failing)
         check = tools.run_check("pytest", "tests")["check"]
         self.assertFalse(check["success"])
-        self.assertEqual(check["tests_run"], 0)  # legacy pytest field counts passes
+        # Count executed tests (passed + failed), not only the "N passed" summary.
+        self.assertEqual(check["tests_run"], 1)
+        self.assertEqual(check["test_report"]["tests_run"], 1)
         self.assertEqual(check["test_report"]["status"], FAILED)
         self.assertEqual(check["test_report"]["failed"], 1)
         self.assertEqual(check["test_report"]["revision"], check["revision"])

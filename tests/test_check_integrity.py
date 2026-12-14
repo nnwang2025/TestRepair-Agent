@@ -36,6 +36,18 @@ class CheckIntegrityTests(unittest.TestCase):
                 self.assertIn("import shadowing", result["error"])
                 self.assertFalse(engine.verification()["behavioral_passed"])
 
+    def test_test_fixture_directory_named_like_stdlib_is_allowed(self):
+        # Click ships tests/typing/ as a typing fixture. It is not a runner
+        # shadow and must not prevent the target test file from running.
+        (self.root / "tests/typing").mkdir()
+        (self.root / "tests/typing/__init__.py").write_text("", encoding="utf-8")
+        engine = self.engine()
+        result = engine.execute(
+            "run_check", {"kind": "unittest", "target": "tests/test_actual.py"})
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("import shadowing", result.get("error", ""))
+        self.assertFalse(result["check"]["success"])
+
     def test_target_aliases_represent_one_current_check(self):
         engine = self.engine()
         first = engine.run_check("unittest", "./tests")["check"]

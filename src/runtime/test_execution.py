@@ -98,9 +98,11 @@ class LocalTrustedBackend:
         if kind == "pytest":
             if junit_path is None:
                 raise TestExecutionError("pytest backend requires a JUnit report path")
-            # -o neutralizes repository addopts; plugin auto-loading is disabled in env.
+            # Keep the repository's configured pytest scope (addopts, markers).
+            # Plugin auto-loading is disabled in the environment and
+            # validate_test_imports still protects the runner identity.
             return [self.python_executable, "-B", "-m", "pytest", "-q", "--tb=short",
-                    "--color=no", "-p", "no:cacheprovider", "-o", "addopts=",
+                    "--color=no", "-p", "no:cacheprovider",
                     f"--junitxml={junit_path}", "--", str(path)]
         if kind == "unittest":
             directory = path if path.is_dir() else path.parent
@@ -226,9 +228,12 @@ class ContainerTestBackend:
         if kind == "pytest":
             if junit_path is None:
                 raise TestExecutionError("pytest backend requires a JUnit report path")
+            # Preserve the repository's configured pytest scope. The
+            # container is the isolation boundary; plugin auto-loading is
+            # disabled in the container environment.
             command.extend([self.image, "python", "-B", "-m", "pytest", "-q",
                             "--tb=short", "--color=no", "-p", "no:cacheprovider",
-                            "-o", "addopts=", "--junitxml=/reports/report.xml",
+                            "--junitxml=/reports/report.xml",
                             "--", container_target])
         elif kind == "unittest":
             host_path = root / target
@@ -283,6 +288,10 @@ def create_test_backend(name: str = "local-trusted", **kwargs: Any):
                                    **kwargs)
     if name == "container":
         kwargs.pop("allow_commands", None)
+        # The host interpreter is irrelevant: the container runs its own
+        # ``python``.  Accept the shared harness arguments but do not forward
+        # ``python_executable`` to ContainerTestBackend.
+        kwargs.pop("python_executable", None)
         limits = ContainerLimits(
             cpus=kwargs.pop("cpus", 1.0),
             memory=kwargs.pop("memory", "512m"),

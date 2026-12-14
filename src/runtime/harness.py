@@ -174,11 +174,18 @@ class HarnessRuntime:
                         run_kwargs["repair_contract"] = repair_contract
                     result = runner.run(question, state.project_path, **run_kwargs)
             else:
-                plan = self.planner.plan(question)
-                if selected == "auto" and plan["task_type"] in {"code_edit", "code_fix"}:
-                    result = self._unavailable()
+                # A trusted RepairContract is only meaningful in the
+                # multiagent TestRepair runtime.  When engine=auto falls back
+                # to the model-free path, never silently run a generic legacy
+                # skill while discarding the contract.
+                if repair_contract is not None:
+                    result = self._unavailable("multiagent")
                 else:
-                    result = self._run_legacy(question, plan, state)
+                    plan = self.planner.plan(question)
+                    if selected == "auto" and plan["task_type"] in {"code_edit", "code_fix"}:
+                        result = self._unavailable()
+                    else:
+                        result = self._run_legacy(question, plan, state)
             result.setdefault("run_id", uuid.uuid4().hex)
             result.setdefault("engine", {"MultiAgentEngineering": "multiagent", "AutonomousEngineering": "autonomous"}.get(result.get("skill"), "legacy"))
             result.setdefault("status", "needs_review")

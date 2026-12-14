@@ -74,6 +74,87 @@ class LocalBackendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             create_test_backend("gvisor")
 
+    def test_pytest_commands_preserve_repository_addopts(self):
+        local = LocalTrustedBackend()
+        local_command = local.build_command(
+            "pytest", "tests", self.root, self.root / "report.xml")
+        self.assertNotIn("addopts=", " ".join(local_command))
+        container = ContainerTestBackend(
+            image="python:3.12-slim", docker_executable="docker")
+        container_command = container.build_command(
+            "pytest", "tests", self.root, self.root / "report.xml",
+            name="mda-scope-check")
+        self.assertNotIn("addopts=", " ".join(container_command))
+
+    def test_pytest_tests_run_counts_passed_and_failed(self):
+        temporary = tempfile.TemporaryDirectory(prefix="mda-count-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / "tests").mkdir()
+        (root / "tests/test_mixed.py").write_text(
+            "def test_pass():\n    assert True\n\n"
+            "def test_fail():\n    assert False\n", encoding="utf-8")
+        workspace = Workspace(str(root))
+        self.addCleanup(workspace.close)
+        check = EngineeringTools(workspace).run_check(
+            "pytest", "tests", timeout_seconds=30)["check"]
+        self.assertFalse(check["success"])
+        self.assertEqual(check["tests_run"], 2)
+        self.assertEqual(check["test_report"]["tests_run"], 2)
+        self.assertEqual(check["test_report"]["passed"], 1)
+        self.assertEqual(check["test_report"]["failed"], 1)
+        self.assertEqual(check["test_report"]["tests_collected"], 2)
+
+    def test_pytest_repository_addopts_marker_scope_is_honored(self):
+        temporary = tempfile.TemporaryDirectory(prefix="mda-addopts-scope-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / "tests").mkdir()
+        (root / "pyproject.toml").write_text(
+            "[tool.pytest.ini_options]\n"
+            "addopts = \"-m 'not stress'\"\n"
+            "markers = [\"stress: stress-only tests\"]\n",
+            encoding="utf-8")
+        (root / "tests/test_scope.py").write_text(
+            "import pytest\n\n"
+            "def test_normal():\n"
+            "    assert True\n\n"
+            "@pytest.mark.stress\n"
+            "def test_stress():\n"
+            "    raise AssertionError('stress test must be deselected')\n",
+            encoding="utf-8")
+        workspace = Workspace(str(root))
+        self.addCleanup(workspace.close)
+        check = EngineeringTools(workspace).run_check(
+            "pytest", "tests", timeout_seconds=30)["check"]
+        self.assertTrue(check["success"], check.get("output"))
+        self.assertEqual(check["test_report"]["status"], "passed")
+        self.assertEqual(check["tests_run"], 1)
+        test_ids = [item.get("test_id") for item in check["test_report"]["tests"]]
+        self.assertFalse(any("test_stress" in (item or "") for item in test_ids),
+                         test_ids)
+
+    def test_create_backend_accepts_harness_arguments_for_container(self):
+        # HarnessRuntime always passes python_executable; the container
+        # backend must accept the shared arguments instead of crashing at
+        # startup when AGENT_TEST_BACKEND=container.
+        backend = create_test_backend(
+            "container", python_executable="/host/python", allow_commands=True,
+            docker_executable="docker", image="python:3.12-slim",
+            cpus=2.0, memory="1g", pids_limit=64)
+        self.assertIsInstance(backend, ContainerTestBackend)
+        self.assertEqual(backend.image, "python:3.12-slim")
+        self.assertEqual(backend.limits.cpus, 2.0)
+
+    def test_backend_configuration_error_is_a_tool_result(self):
+        # A bad run_check target must be an observation the model can react
+        # to, not an exception that aborts the whole autonomous run.
+        (self.root / "README.txt").write_text("not a test module", encoding="utf-8")
+        result = self.engine().execute(
+            "run_check", {"kind": "unittest", "target": "README.txt"})
+        self.assertFalse(result["ok"])
+        self.assertIn("unittest target", result["error"])
+
 
 class ContainerCommandTests(unittest.TestCase):
     def setUp(self):
@@ -213,15 +294,22 @@ class ContainerIntegrationTests(unittest.TestCase):
         root = Path(temporary.name) / "project"
         root.mkdir()
         (root / "tests").mkdir()
+        # python:3.12-slim contains unittest but not pytest. Use unittest so
+        # this integration test verifies the real container path without
+        # requiring a custom image. The pytest container path is covered by
+        # the real-world validation with a pytest-enabled image.
         (root / "tests/test_calc.py").write_text(
+            "import unittest\n"
             "from calc import add\n"
-            "def test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+            "class TestAdd(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(add(2, 3), 5)\n", encoding="utf-8")
         (root / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
         workspace = Workspace(str(root))
         self.addCleanup(workspace.close)
         engine = EngineeringTools(workspace, test_backend=ContainerTestBackend(
             image="python:3.12-slim", image_check=lambda: None))
-        check = engine.run_check("pytest", "tests", timeout_seconds=60)["check"]
+        check = engine.run_check("unittest", "tests", timeout_seconds=60)["check"]
         self.assertTrue(check["success"], check.get("output"))
         self.assertEqual(check["test_report"]["status"], "passed")
         self.assertEqual(check["execution_backend"], "container")

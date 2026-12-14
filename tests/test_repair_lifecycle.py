@@ -473,9 +473,10 @@ class CompletionGateTests(LifecycleTestBase):
                   if item["step"] == "工具执行"
                   and item["detail"].get("tool") == "delegate"
                   and item["detail"].get("is_error")]
-        self.assertTrue(any("reserved for independent review" in
-                            str(item["detail"].get("observation"))
-                            for item in errors))
+        self.assertTrue(any(
+            "reserved for independent review" in str(item["detail"].get("observation"))
+            or "current attempt passed" in str(item["detail"].get("observation"))
+            for item in errors))
         self.assertEqual(result["repair"]["attempts"][0]["status"], "passed")
 
     def test_one_passing_target_file_does_not_complete_a_multi_selector_contract(self):

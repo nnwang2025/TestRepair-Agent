@@ -720,8 +720,14 @@ class TaskManager:
         approval = self._approval(task_id, patch_id)
         if approval["status"] == "applied":
             raise TaskConflict("This patch has already been applied")
-        if approval["status"] not in APPLICABLE_APPROVAL_STATUSES:
-            raise TaskConflict(f"Approval status {approval['status']!r} cannot be applied")
+        # The documented human workflow is approve -> apply.  Approval changes
+        # only the decision; applying is the separate, explicit write step.
+        # Refuse a pending (or rejected/stale/inconsistent) patch so the API
+        # cannot skip the recorded approval gate that the Web UI enforces.
+        if approval["status"] != "approved":
+            raise TaskConflict(
+                f"Approval status {approval['status']!r} cannot be applied; "
+                "approve the patch before applying it")
         task = self.repository.get_task(task_id)
         if task["status"] == "inconsistent":
             raise TaskConflict("Task is inconsistent; manual review is required before applying")

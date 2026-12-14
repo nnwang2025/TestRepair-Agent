@@ -222,6 +222,129 @@ class DiagnosisGateTests(GateTestBase):
         self.assertIn("assertEqual(add(2, 3), 5)",
                       (tools.root / "tests/test_calc.py").read_text(encoding="utf-8"))
 
+    def test_repository_pytest_filter_cannot_hide_contract_target(self):
+        root = self.project({
+            "calculator.py": BUGGY_CALC,
+            "pyproject.toml": (
+                "[tool.pytest.ini_options]\n"
+                "addopts = \"-k 'not test_add'\"\n"),
+            "tests/test_calc.py": (
+                "import unittest\nfrom calculator import add\n"
+                "class CalcTests(unittest.TestCase):\n"
+                "    def test_add(self): self.assertEqual(add(2, 3), 5)\n"),
+        })
+        tools = self.tools(root)
+        tools.enable_testrepair(self.contract())
+        check = tools.run_check("pytest", "tests")["check"]
+        test_ids = [item.get("test_id") for item in check["test_report"]["tests"]]
+        self.assertNotIn("test_calc.CalcTests.test_add", test_ids)
+        acceptance = tools.repair_state.acceptance_status(
+            [check], tools.workspace.revision())
+        self.assertFalse(acceptance["satisfied"])
+        self.assertIn("test_calc.CalcTests.test_add",
+                      acceptance["missing_selectors"])
+
+    def test_contract_diagnosis_seeds_plan_and_unblocks_engineer_edit(self):
+        tools = self.tools(self.calculator_project())
+        tools.enable_testrepair(self.contract())
+        check = tools.run_check("unittest", "tests")["check"]
+        self.assertEqual(check["test_report"]["status"], "failed")
+        report = tools.get_test_report()
+        read = tools.read_file("calculator.py")
+        result = tools.execute("submit_diagnosis", {
+            "test_ids": report["failure_test_ids"],
+            "failure_signatures": report["failure_signatures"],
+            "suspected_files": ["calculator.py"],
+            "suspected_symbols": ["add"],
+            "root_cause_hypothesis": "The implementation subtracts instead of adding.",
+            "evidence_ids": [report["report_evidence_id"], read["evidence_id"]],
+        })
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(tools.plan["task_type"], "fix")
+        self.assertEqual(tools.plan["version"], 1)
+        self.assertIn(
+            "All RepairContract target and regression selectors pass on the current candidate",
+            tools.plan["acceptance_criteria"])
+        self.assertIn("No test or test-config files changed",
+                      tools.plan["acceptance_criteria"])
+
+        edited = tools.execute("replace_text", {
+            "path": "calculator.py",
+            "old_text": "    return a - b\n",
+            "new_text": "    return a + b\n",
+        })
+        self.assertTrue(edited["ok"], edited)
+        attempt = tools.repair_state.active_attempt()
+        self.assertIsNotNone(attempt)
+        self.assertEqual(attempt.status, "editing")
+        self.assertIn("calculator.py", attempt.edits)
+
+    def test_contract_edit_without_diagnosis_gets_diagnosis_gate_not_update_plan(self):
+        tools = self.tools(self.calculator_project())
+        tools.enable_testrepair(self.contract())
+        result = tools.execute("replace_text", {
+            "path": "calculator.py",
+            "old_text": "    return a - b\n",
+            "new_text": "    return a + b\n",
+        })
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["repair_gate"]["reason"], "diagnosis_required")
+        self.assertEqual(tools.plan, {})
+        self.assertEqual(tools.repair_state.attempts, [])
+        self.assertNotIn("update_plan", result["error"])
+
+    def test_planner_plan_is_not_overwritten_by_diagnosis_seed(self):
+        tools = self.tools(self.calculator_project())
+        tools.enable_testrepair(self.contract())
+        tools.update_plan("Planner objective", ["planner criterion"], ["step"], "fix")
+        tools.run_check("unittest", "tests")
+        report = tools.get_test_report()
+        read = tools.read_file("calculator.py")
+        result = tools.execute("submit_diagnosis", {
+            "test_ids": report["failure_test_ids"],
+            "failure_signatures": report["failure_signatures"],
+            "suspected_files": ["calculator.py"],
+            "suspected_symbols": ["add"],
+            "root_cause_hypothesis": "The implementation subtracts instead of adding.",
+            "evidence_ids": [report["report_evidence_id"], read["evidence_id"]],
+        })
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(tools.plan["objective"], "Planner objective")
+        self.assertEqual(tools.plan["acceptance_criteria"], ["planner criterion"])
+        self.assertEqual(tools.plan["version"], 1)
+
+    def test_engineer_without_diagnosis_terminates_without_patch(self):
+        project = self.calculator_project()
+        edit = ("replace_text", {
+            "path": "calculator.py",
+            "old_text": "    return a - b\n",
+            "new_text": "    return a + b\n",
+        })
+        models = {role: ScriptedModel([]) for role in ROLES}
+        models["coordinator"] = ScriptedModel([
+            ("delegate", {"role": "engineer", "evidence_ids": [],
+                          "objective": "Edit calculator.py to fix the failing test"}),
+            ("finish", {"status": "blocked", "evidence_ids": [],
+                        "summary": "Engineer could not establish a diagnosis; stopped"}),
+        ])
+        models["engineer"] = ScriptedModel([
+            ("run_check", {"kind": "unittest", "target": "tests"}),
+            edit, edit, edit,
+        ])
+        result = MultiAgentRunner(
+            llm_factory=models.__getitem__, max_steps=10, max_seconds=30,
+            max_worker_steps=6).run(
+            "Repair the failing test", str(project), repair_contract=self.contract())
+
+        self.assertEqual(result["status"], "blocked", result["answer"])
+        self.assertIsNone(result["pending_patch"])
+        self.assertEqual(result["repair"]["diagnoses"], [])
+        self.assertEqual(result["repair"]["attempts"], [])
+        self.assertEqual((project / "calculator.py").read_text(encoding="utf-8"),
+                         BUGGY_CALC)
+        self.assertTrue(any(item.get("step") == "修复门禁拒绝"
+                            for item in result["agent_trace"]))
+
     def test_missing_diagnosis_and_forged_or_insufficient_evidence_cannot_authorize(self):
         tools = self.tools(self.calculator_project())
         tools.enable_testrepair(self.contract())

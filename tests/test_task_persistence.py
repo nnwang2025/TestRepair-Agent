@@ -201,6 +201,9 @@ class TaskPersistenceTests(unittest.TestCase):
         task = self._submit()
         self.manager.run_once()
         patch_id = self.manager.get_approval(task["task_id"])["patch_id"]
+        with self.assertRaises(TaskConflict):
+            self.manager.apply_task(task["task_id"], patch_id)
+        self.manager.approve_task(task["task_id"], patch_id)
         first = self.manager.apply_task(task["task_id"], patch_id)
         self.assertEqual(first["status"], "applied")
         self.assertFalse(first["already_applied"])

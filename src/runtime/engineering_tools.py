@@ -34,6 +34,10 @@ from .workspace import (CheckpointConflict, CheckpointError, WorkspaceError,
 
 MAX_FILE_BYTES = 512_000
 MAX_OUTPUT_CHARS = 12_000
+CONTRACT_ACCEPTANCE_CRITERIA = (
+    "All RepairContract target and regression selectors pass on the current candidate",
+    "No test or test-config files changed",
+)
 EXCLUDED_PARTS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules",
                   "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
                   ".minidevagent", ".tox", ".nox", ".idea", ".vscode"}
@@ -284,14 +288,28 @@ def validate_test_imports(root: Path, test_directory: Path) -> None:
 
     This protects the identity of the selected runner, not arbitrary Python code
     execution. A repository requiring these name collisions needs another runner.
+
+    ``root`` and ``root/src`` are on ``PYTHONPATH`` before the runner starts, so
+    any reserved module there is rejected.  The test file's directory is
+    inserted later by pytest; only regular module *files* there can shadow a
+    later import.  A fixture package such as ``tests/typing/`` is a legitimate
+    test-data directory (for example in Click) and is not a runner shadow.
     """
     reserved = set(getattr(sys, "stdlib_module_names", ())) | {
         "unittest", "pytest", "_pytest", "pluggy", "sitecustomize", "usercustomize"}
     reserved = {name.casefold() for name in reserved}
-    for base in {root, root / "src", test_directory}:
+    checked = set()
+    for base, allow_directories in ((root, True), (root / "src", True),
+                                    (test_directory, False)):
         if not base.is_dir():
             continue
+        key = base.resolve()
+        if key in checked:
+            continue
+        checked.add(key)
         for entry in base.iterdir():
+            if entry.is_dir() and not allow_directories:
+                continue
             module = entry.name if entry.is_dir() else entry.name.split(".", 1)[0]
             if module.casefold() in reserved and (entry.is_dir() or entry.suffix.lower() in {".py", ".pyw", ".pyc", ".pyd", ".so"}):
                 raise ValueError(f"Test runner import shadowing is not supported: {entry.relative_to(root)}")
@@ -432,7 +450,8 @@ class EngineeringTools:
         except RepairGateError as exc:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                     "repair_gate": exc.detail, "blocked": True}
-        except (ValueError, OSError, SyntaxError, UnicodeError, WorkspaceError) as exc:
+        except (ValueError, OSError, SyntaxError, UnicodeError, WorkspaceError,
+                TestExecutionError) as exc:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def update_plan(self, objective: str, acceptance_criteria: list[str], steps: list[str], task_type: str = "engineering") -> dict[str, Any]:
@@ -489,8 +508,13 @@ class EngineeringTools:
 
     def _editable(self, raw: str, *, exists: bool = False) -> Path:
         if not self.plan:
-            raise ValueError("Call update_plan before editing files")
-        if self.plan.get("task_type") == "analysis":
+            # In a trusted RepairContract run the validated diagnosis seeds a
+            # runtime-owned plan from the contract. Before that, let the repair
+            # gate return a precise diagnosis_required denial instead of asking
+            # the engineer for the planner-only update_plan tool.
+            if self.repair_state is None:
+                raise ValueError("Call update_plan before editing files")
+        elif self.plan.get("task_type") == "analysis":
             raise ValueError("Analysis tasks are read-only; do not modify files without a user engineering request")
         target = self._path(raw, must_exist=exists)
         if target == self.root or target.exists() and not target.is_file():
@@ -959,6 +983,31 @@ class EngineeringTools:
                      "The cause remains a hypothesis until tests demonstrate a change."),
         }
 
+    def _seed_contract_plan(self) -> None:
+        """Create the runtime-owned plan when no planner has supplied one.
+
+        A trusted RepairContract is the acceptance source in TestRepair mode.
+        The diagnosis is already validated by the contract gate, so the plan
+        can be derived deterministically instead of leaving the engineer
+        blocked behind a planner-only tool.
+        """
+        if self.plan or self.repair_contract is None:
+            return
+        contract = self.repair_contract
+        self.plan = {
+            "objective": f"Repair {contract.task_id} under the trusted RepairContract",
+            "acceptance_criteria": list(CONTRACT_ACCEPTANCE_CRITERIA),
+            "steps": [
+                "Run the contract target tests",
+                "Submit a validated diagnosis",
+                "Edit only contract-allowed source paths",
+                "Run target and regression tests",
+                "Obtain independent review",
+            ],
+            "task_type": "fix",
+            "version": 1,
+        }
+
     def submit_diagnosis(self, test_ids: list[str], failure_signatures: list[str],
                          suspected_files: list[str], suspected_symbols: list[str],
                          root_cause_hypothesis: str, evidence_ids: list[str]) -> dict[str, Any]:
@@ -998,6 +1047,10 @@ class EngineeringTools:
             report_evidence_id=check["evidence_id"],
             current_revision=revision,
         )
+        # The contract has validated the diagnosis. Seed the plan only when a
+        # planner has not already established one; a planner plan keeps
+        # precedence and can still be updated through update_plan.
+        self._seed_contract_plan()
         diagnosis_evidence = self._evidence("diagnosis", diagnosis.to_dict(), revision=revision)
         return {
             "diagnosis": diagnosis.to_dict(),
@@ -1151,13 +1204,6 @@ class EngineeringTools:
                     timeout=timeout, junit_path=junit_path)
                 command = result.get("command") or []
                 output = result["output"]
-                if kind == "pytest":
-                    passes = re.findall(r"\b(\d+) passed\b", output)
-                    result["tests_run"] = int(passes[-1]) if passes else 0
-                else:
-                    counts = re.findall(r"Ran (\d+) tests?\b", output)
-                    skipped = re.findall(r"skipped=(\d+)", output)
-                    result["tests_run"] = max(0, (int(counts[-1]) if counts else 0) - (int(skipped[-1]) if skipped else 0))
                 report = build_test_report(
                     framework=kind,
                     output=output,
@@ -1171,6 +1217,10 @@ class EngineeringTools:
                     duration_seconds=round(time.monotonic() - started, 3),
                     junit_xml_path=junit_path,
                 )
+                # The structured report owns the counts.  Using only the
+                # "N passed" summary under-reported tests_run whenever tests
+                # failed (1831 passed + 4 failed was reported as 1831).
+                result["tests_run"] = report.tests_run
                 result["test_report"] = report.to_dict()
                 report_parse_ok = report.status != UNKNOWN
             finally:

@@ -85,6 +85,29 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("a - b", (self.root / "app.py").read_text())
         self.assertFalse((self.root / "new.py").exists())
 
+    def test_contract_with_no_model_is_blocked_not_silently_legacy(self):
+        from src.runtime.repair_contract import RepairContract
+
+        contract = RepairContract.from_mapping({
+            "task_id": "contract-no-model", "project_id": "p",
+            "target_tests": ["app"], "regression_tests": ["app"],
+            "allowed_edit_paths": ["app.py"],
+        })
+        result = self.harness.ask(
+            "s", "这个项目是什么", engine="auto", repair_contract=contract)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["engine"], "multiagent")
+        self.assertIsNone(result.get("repair"))
+
+    def test_cli_repeated_questions_report_refusal_without_traceback(self):
+        import src.main as cli
+
+        with patch.object(cli, "HarnessRuntime") as harness, \
+                patch.object(cli, "_ask_and_maybe_apply",
+                             side_effect=ValueError("pending patch")) as ask:
+            cli.run_cli(str(self.root), session_id="cli", questions=["a", "b"])
+        self.assertEqual(ask.call_count, 2)
+
     def test_no_model_reports_blocked_for_engineering(self):
         result = self.harness.ask("s", "实现分页功能")
         self.assertEqual(result["status"], "blocked")

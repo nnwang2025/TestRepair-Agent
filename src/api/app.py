@@ -45,7 +45,8 @@ def create_app(*, settings: Settings | None = None,
         version=VERSION,
         lifespan=lifespan,
         description=("面向 Python 仓库的自主工程执行：SQLite 任务持久化、单 Worker 异步执行、"
-                     "中断恢复和人工补丁审批。仅用于可信本地环境；项目路径受 AGENT_PROJECT_ROOT 限制。"),
+                     "中断恢复和人工补丁审批。仅用于可信本地环境；任务提交的项目路径受 "
+                     "AGENT_PROJECT_ROOT 限制。"),
     )
     app.state.harness = harness
     app.state.task_manager = task_manager

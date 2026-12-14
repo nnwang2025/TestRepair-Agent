@@ -28,7 +28,13 @@ def run_cli(project_path: str, session_id: str = "cli", trace: bool = False, que
     print(f"MiniDevAgent CLI 已就绪，当前分析项目：{root}")
     if questions:
         for question in questions:
-            _ask_and_maybe_apply(harness, session_id, question, trace=trace, auto_yes=auto_yes, interactive=False, engine=engine)
+            try:
+                _ask_and_maybe_apply(harness, session_id, question, trace=trace, auto_yes=auto_yes, interactive=False, engine=engine)
+            except (ValueError, RuntimeError, OSError) as exc:
+                # Match the interactive loop: a kept dry-run patch (or any
+                # other task-level refusal) is reported, not shown as a
+                # traceback, so repeated --question input stays usable.
+                print(f"任务未完成：{exc}")
         return
     print("请输入工程任务；:patch 查看待审查补丁，:apply 应用，:discard 丢弃，exit 退出。")
     while True:

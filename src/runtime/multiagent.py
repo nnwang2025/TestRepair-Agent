@@ -88,6 +88,14 @@ only be completed with fresh independent approval. Use needs_review for incomple
 blocked for missing necessary information. Workers have bounded turns; a failed delegation is not success.
 Failed delegations may expose partial_evidence_ids: these are observed facts, not completed work or
 approval. Pass useful partial IDs explicitly to another worker for confirmation and continuation.
+In a trusted RepairContract run, the contract's target/regression selectors are the acceptance
+source and the runtime may seed the plan from a validated diagnosis. Plan/explore only when the
+repository is genuinely unfamiliar; for a small localized bug, delegate one engineer directly to
+run the contract target tests, submit a diagnosis, edit allowed source paths, and run
+target+regression. Do not request diagnostic-only engineer work, and do not repeat planner/explorer
+passes once the failing tests and source are known. Reserve remaining calls for engineering and
+independent review; if the budget is nearly exhausted, finish blocked with the exact reason
+instead of spending it on another diagnostic pass.
 """,
     "planner": """You are the planning agent. Independently inspect the repository and use relevant analysis skills.
 Maintain a checkable shared objective, task_type, acceptance_criteria and steps through update_plan.
@@ -108,6 +116,8 @@ the assigned objective in the shared candidate. Use existing code_edit/code_fix 
 The planner owns acceptance criteria; you cannot replace them. Run useful baseline checks before edits,
 add regression tests when appropriate, and use actual failures to revise the solution. Support multi-file
 features, bug fixes, refactors and maintenance. Inspect get_diff and run behavioral checks after edits.
+In a RepairContract run, once you have a current test report and source evidence, submit the diagnosis
+and continue to the edit/test cycle within your allowance; do not stop at a diagnostic-only report.
 Report what changed, evidence and remaining issues; your report cannot independently approve completion.
 """,
     "reviewer": """You are the independent reviewer. You cannot edit files or alter the plan. Inspect the CURRENT
@@ -291,6 +301,11 @@ class _TeamRun:
                                        "context_compactions": 0, "max_context_chars_observed": 0}
         self.usage: dict[str, int] = {}
         self.usage_requests = 0
+        self.role_delegations: dict[str, int] = {role: 0 for role in ROLES}
+        self.no_progress_delegations = 0
+        self._diagnosis_phase_mark = 0
+        self._last_active_diagnosis_id: str | None = None
+        self.last_review_verdict: str | None = None
         self.status, self.reason = "failed", "Team did not finish"
 
     def event(self, step: str, agent: AgentSession | None = None, handoff_id: str | None = None,
@@ -348,6 +363,134 @@ class _TeamRun:
             "remaining_model_calls": remaining,
             "next_action": ("finish" if approval_current else
                             "delegate reviewer" if passed else None),
+        }
+
+    def _exploration_cap(self) -> int:
+        """Shared model calls allowed for pre-diagnosis planner/explorer work.
+
+        The cap is deliberately bounded to roughly one worker pass.  It can
+        never exceed the global step budget and leaves room for engineering
+        and review through the delivery reserve below.
+        """
+        return max(6, min(2 * self.config.max_worker_steps,
+                          self.config.max_steps // 3))
+
+    def _delivery_reserve(self) -> int:
+        """Calls reserved for an implementation pass plus review/finish.
+
+        Planner/explorer delegations must not consume this reserve.  The
+        engineer/reviewer still consume the shared budget normally; the reserve
+        is a routing guard, not a separate pool.
+        """
+        if self.engine is None or self.engine.repair_state is None:
+            return 0
+        return min(self.config.max_worker_steps, 12) + 5
+
+    def _sync_diagnosis_phase(self) -> None:
+        """Reset the exploration budget boundary on diagnosis/rollback changes.
+
+        A validated diagnosis starts a new phase (no more initial exploration).
+        A rollback invalidates the diagnosis and deliberately allows a bounded
+        re-diagnosis phase; the mark moves so that phase gets its own cap.
+        """
+        if self.engine is None or self.engine.repair_state is None:
+            return
+        diagnosis = self.engine.repair_state.active_diagnosis()
+        current = diagnosis.diagnosis_id if diagnosis is not None else None
+        if current != self._last_active_diagnosis_id:
+            self._last_active_diagnosis_id = current
+            self._diagnosis_phase_mark = self.metrics["model_calls"]
+
+    def _exploration_slot(self, worker_cap: int) -> tuple[int, str | None]:
+        """Return an effective pre-diagnosis worker cap or a routing error."""
+        state = self.engine.repair_state if self.engine else None
+        if state is None:
+            return worker_cap, None
+        if state.active_diagnosis() is not None and not state.attempts:
+            return 0, (
+                "A validated diagnosis is active. Delegate the engineer to edit and "
+                "test; re-diagnosis requires a rollback that invalidates the diagnosis.")
+        used = max(0, self.metrics["model_calls"] - self._diagnosis_phase_mark)
+        cap = self._exploration_cap()
+        available = cap - used
+        if available < 2:
+            return 0, (
+                f"Exploration budget for this diagnosis phase is exhausted "
+                f"({used}/{cap} shared model calls). Delegate the engineer to run "
+                "target tests and submit a diagnosis, or finish blocked.")
+        effective = min(worker_cap, available)
+        remaining = self.config.max_steps - self.metrics["model_calls"]
+        reserve = self._delivery_reserve()
+        if remaining <= reserve:
+            return 0, (
+                f"Only {remaining} shared model calls remain; {reserve} are reserved "
+                "for engineering and review. Delegate the engineer/reviewer or finish "
+                "blocked instead of more exploration.")
+        return effective, None
+
+    def _progress_signature(self) -> tuple[Any, ...] | None:
+        """Runtime-owned delivery progress, used for repeated-delegation control."""
+        if self.engine is None or self.engine.repair_state is None:
+            return None
+        state = self.engine.repair_state
+        return (
+            self.engine.plan.get("version", 0) if self.engine.plan else 0,
+            len(state.diagnoses),
+            len(state.attempts),
+            self.workspace.revision() if self.workspace else "",
+            len(self.engine.checks),
+            bool(self.approval),
+        )
+
+    def _orchestration_state(self) -> dict[str, Any]:
+        """State-driven routing summary exposed to the coordinator."""
+        if self.engine is None or self.engine.repair_state is None:
+            return {"phase": "general", "next_action": None,
+                    "allowed_delegations": list(ROLES[1:]),
+                    "remaining_model_calls": self.config.max_steps - self.metrics["model_calls"],
+                    "delivery_reserved_model_calls": 0,
+                    "exploration_calls_used": None, "exploration_calls_cap": None,
+                    "diagnosis_active": False, "attempt_count": 0,
+                    "last_review_verdict": None}
+        self._sync_diagnosis_phase()
+        state = self.engine.repair_state
+        diagnosis = state.active_diagnosis()
+        delivery = self._delivery_status()
+        remaining = self.config.max_steps - self.metrics["model_calls"]
+        reserve = self._delivery_reserve()
+        allowed: list[str] = []
+        if delivery["approval_current"]:
+            phase, next_action = "finish", "finish"
+        elif delivery["delivery_ready"]:
+            phase, next_action = "review", "delegate reviewer"
+            allowed = ["reviewer"]
+            if self.last_review_verdict in {"revise", "blocked"}:
+                allowed.append("engineer")
+        elif diagnosis is not None and not state.attempts:
+            phase, next_action = "engineer", "delegate engineer to edit and test"
+            allowed = ["engineer"]
+        elif diagnosis is not None:
+            phase, next_action = "repair", "delegate engineer; replan only when needed"
+            allowed = ["engineer"]
+            if state.attempts and remaining - reserve >= 2:
+                allowed.extend(["planner", "explorer"])
+        else:
+            phase, next_action = "diagnose", "delegate engineer or one bounded planner/explorer"
+            allowed = ["engineer"]
+            effective, error = self._exploration_slot(self.config.max_worker_steps)
+            if error is None and effective >= 2:
+                allowed.extend(["planner", "explorer"])
+        used = max(0, self.metrics["model_calls"] - self._diagnosis_phase_mark)
+        return {
+            "phase": phase, "next_action": next_action,
+            "allowed_delegations": allowed,
+            "remaining_model_calls": remaining,
+            "delivery_reserved_model_calls": reserve,
+            "exploration_calls_used": used if diagnosis is None else None,
+            "exploration_calls_cap": self._exploration_cap() if diagnosis is None else None,
+            "diagnosis_active": diagnosis is not None,
+            "attempt_count": len(state.attempts),
+            "last_review_verdict": self.last_review_verdict,
         }
 
     def allowed_tools(self, role: str) -> set[str]:
@@ -496,6 +639,7 @@ class _TeamRun:
                                   if self.engine.repair_controller is not None else None),
                 "repair_feedback": repair_feedback,
                 "delivery": self._delivery_status(),
+                "orchestration": self._orchestration_state(),
                 "review_approval": current_approval,
                 "evidence": evidence_state,
                 "recent_reports": [{"handoff_id": item["handoff_id"], "role": item["role"],
@@ -549,6 +693,15 @@ class _TeamRun:
         if any(item["revision"] != revision for item in entries):
             raise ValueError("Report evidence is stale; inspect the CURRENT candidate and cite fresh evidence")
         verdict = arguments["verdict"]
+        if (agent.role == "engineer" and self.engine.repair_state is not None
+                and self.engine.repair_state.active_diagnosis() is None):
+            check = self.engine._latest_current_test_check()
+            report_data = (check or {}).get("test_report") or {}
+            if report_data.get("status") in {"failed", "error"}:
+                raise ValueError(
+                    "A current failing test report exists but no validated diagnosis. "
+                    "Submit a diagnosis before reporting; a diagnostic-only engineer report "
+                    "cannot advance the RepairContract.")
         if verdict in {"done", "approved"} and not ids:
             raise ValueError("A successful worker report requires actual current-revision evidence")
         if verdict == "approved":
@@ -627,6 +780,7 @@ class _TeamRun:
             self.approval = {"revision": revision, "plan_version": self.engine.plan.get("version"),
                              "agent_id": agent.agent_id, "handoff_id": handoff["handoff_id"],
                              "evidence_ids": ids}
+            self.last_review_verdict = "approved"
             self.event("独立审查", agent, handoff["handoff_id"], verdict="approved",
                        revision=revision, plan_version=self.engine.plan.get("version"),
                        evidence_ids=ids,
@@ -636,6 +790,7 @@ class _TeamRun:
                        scope=scope)
         elif agent.role == "reviewer":
             self.approval = None
+            self.last_review_verdict = verdict
         agent.reports += 1
         return {"ok": True, **arguments, "agent_id": agent.agent_id, "role": agent.role,
                 "revision": revision, "plan_version": self.engine.plan.get("version"),
@@ -647,8 +802,45 @@ class _TeamRun:
             raise ValueError("Can only hand off evidence from actual worker reports")
         role = args["role"]
         agent = self.agents[role]
+        self._sync_diagnosis_phase()
         delivery = self._delivery_status()
         worker_cap = self.config.max_worker_steps
+        state = self.engine.repair_state if self.engine is not None else None
+        if state is not None:
+            if delivery["delivery_ready"] and not delivery["approval_current"]:
+                if role != "reviewer" and not (
+                        role == "engineer"
+                        and self.last_review_verdict in {"revise", "blocked"}):
+                    raise ValueError(
+                        "The current attempt passed at this revision. Delegate the "
+                        "independent reviewer or call finish. More engineering requires "
+                        "a reviewer revise.")
+            if role in {"planner", "explorer"}:
+                diagnosis = state.active_diagnosis()
+                if diagnosis is not None and not state.attempts:
+                    raise ValueError(
+                        "A validated diagnosis is active. Delegate the engineer to edit "
+                        "and test; re-diagnosis requires a rollback that invalidates the "
+                        "diagnosis.")
+                if diagnosis is None:
+                    worker_cap, error = self._exploration_slot(worker_cap)
+                    if error:
+                        raise ValueError(error)
+                else:
+                    remaining = self.config.max_steps - self.metrics["model_calls"]
+                    reserve = self._delivery_reserve()
+                    available = remaining - reserve
+                    if available < 2:
+                        raise ValueError(
+                            f"Only {remaining} shared model calls remain; "
+                            f"{reserve} are reserved for engineering and review. "
+                            "Delegate the engineer/reviewer or finish blocked.")
+                    worker_cap = min(worker_cap, available)
+            elif role == "reviewer":
+                if not delivery["delivery_ready"] and not delivery["approval_current"]:
+                    raise ValueError(
+                        "Reviewer requires a passing repair attempt at the current "
+                        "revision; delegate the engineer first.")
         if delivery["delivery_ready"]:
             remaining = delivery["remaining_model_calls"]
             if delivery["approval_current"]:
@@ -671,6 +863,8 @@ class _TeamRun:
         # coordinator's semantic repetition history remains run-scoped.
         agent.repeated.clear()
         agent.worker_steps_remaining = worker_cap
+        self.role_delegations[role] += 1
+        before_progress = self._progress_signature()
         handoff = {"handoff_id": f"h{len(self.handoffs) + 1}", "from_agent": coordinator.agent_id,
                    "agent_id": agent.agent_id, "role": role, "objective": args["objective"],
                    "evidence_ids": ids, "revision": self.workspace.revision(),
@@ -714,6 +908,15 @@ class _TeamRun:
         coordinator.visible_evidence.update(shared_ids)
         agent.status = handoff["status"]
         self.event("任务回报", agent, handoff["handoff_id"], report=_compact(result))
+        after_progress = self._progress_signature()
+        if not stop and before_progress is not None and after_progress == before_progress:
+            self.no_progress_delegations += 1
+            if self.no_progress_delegations >= 3:
+                raise _StopRun(
+                    "blocked",
+                    "Repeated worker delegations without plan/diagnosis/attempt/test progress")
+        elif after_progress != before_progress:
+            self.no_progress_delegations = 0
         if stop:
             raise stop
         evidence = (self.evidence(shared_ids)[-12:]
@@ -779,6 +982,7 @@ class _TeamRun:
                 self.diff_observations[agent.agent_id] = (self.workspace.revision(), handoff["handoff_id"])
             if name == "update_plan":
                 self.approval = None
+                self.last_review_verdict = None
                 result.update(completion_tool="report", evidence_ids=[result["evidence_id"]],
                     report_hint="Planning deliverable saved. If it covers your assignment, call report with verdict done "
                                 "and current evidence IDs to return control to the coordinator; other roles implement and test.")
@@ -862,6 +1066,7 @@ class _TeamRun:
             attempt = result.get("attempt") or {}
             restored = result.get("checkpoint") or {}
             self.approval = None
+            self.last_review_verdict = None
             self.event("修复尝试回滚", agent, handoff_id,
                        attempt_id=attempt.get("attempt_id"),
                        attempt_status=attempt.get("status"),
@@ -883,6 +1088,8 @@ class _TeamRun:
                        source_context_count=len(result.get("source_contexts", [])))
         elif name == "submit_diagnosis" and result.get("ok"):
             diagnosis = result.get("diagnosis", {})
+            self.approval = None
+            self.last_review_verdict = None
             self.event("诊断已校验", agent, handoff_id,
                        diagnosis_id=diagnosis.get("diagnosis_id"),
                        diagnosis_status=diagnosis.get("status"),
@@ -980,6 +1187,7 @@ class _TeamRun:
                     after = self.workspace.revision()
                     if before != after:
                         self.approval = None
+                        self.last_review_verdict = None
                         for session in self.agents.values():
                             session.repeated.clear()
                     self.metrics["tool_errors"] += int(not result.get("ok", False))
@@ -1101,7 +1309,10 @@ class _TeamRun:
             verification_runs=len(self.engine.checks) if self.engine else 0, token_usage=self.usage or None,
             usage_reported_requests=self.usage_requests,
             usage_complete=self.usage_requests == self.metrics["model_calls"] and self.usage_requests > 0,
-            cost=None, model=getattr(getattr(self.config.llm, "settings", None), "model_name", None))
+            cost=None, model=getattr(getattr(self.config.llm, "settings", None), "model_name", None),
+            delegations_by_role=dict(self.role_delegations),
+            no_progress_delegations=self.no_progress_delegations,
+            last_review_verdict=self.last_review_verdict)
         self.event("多智能体执行结束", status=self.status, **self.metrics)
         check_summary = "; ".join(f"{item['kind']}({item['target']}): {'passed' if item['success'] else 'failed'}, tests={item.get('tests_run', 0)}"
                                  for item in verification.get("current_checks", [])) or "当前候选版本没有验证结果"
