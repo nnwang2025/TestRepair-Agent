@@ -346,6 +346,7 @@ docs/             评测报告、验证记录与展示截图
 - [最终交付报告](docs/testrepair_final_report.md)：完整架构、真实模型评测、预算、失败分析和发布边界。
 - [跨 Attempt 验证记录](docs/testrepair_iteration_validation.md)：三次专项实验为什么没有验证回滚能力。
 - [Click 真实仓库验证记录](docs/testrepair_realworld_validation.md)：issue #2819 的容器隔离、真实模型运行、补丁与未完成交付边界。
+- [Eval 评测体系设计](docs/testrepair_eval_system_design.md)：评测指标、公平对照、分层任务集与历史数据审计；这是评测方案与历史审计，不是新的模型评测结果。
 - [第三方许可证说明](THIRD_PARTY_NOTICES.md)：直接依赖、宽松许可证清单与 Docker 再分发注意事项。
 - [源码学习路线](LEARNING_GUIDE.md)：按一次任务追踪工具循环、多 Agent 协作、Skill、证据和独立验收。
 - [评测说明](evals/README.md)：任务格式、指标、正确解读方式和 Round-9 入口。
